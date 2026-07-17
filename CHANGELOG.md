@@ -33,7 +33,7 @@ First stable release. Complete rewrite of the v0 prototype.
   (`ai-title` > `summary` > first user message; v0 read line 1, which is a
   `{"type":"mode"}` record — nearly always empty).
 - **Packaging**: `install.sh` (curl-able), Homebrew formula, CI
-  (shellcheck + 39 bats tests on macOS + Linux + bash 3.2 parse check).
+  (shellcheck + 40 bats tests on macOS + Linux + bash 3.2 parse check).
 
 ### Fixed
 

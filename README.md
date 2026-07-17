@@ -250,7 +250,7 @@ rm -rf ~/.local/state/claude-hibernate         # snapshots + history
 
 ```bash
 shellcheck -x scripts/claude-hibernate.sh   # lint
-bats tests/                                 # 39 tests, fully isolated
+bats tests/                                 # 40 tests, fully isolated
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/SPEC.md](docs/SPEC.md) for
