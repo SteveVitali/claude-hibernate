@@ -54,7 +54,8 @@ add_proc() {
 # layout: "flat" (default) or "sessions"
 make_transcript() {
   local cwd="$1" sid="$2" age="${3:-0}" title="${4:-}" layout="${5:-flat}"
-  local proj="$CLAUDE_CONFIG_DIR/projects/$(mangle "$cwd")" file
+  local proj file
+  proj="$CLAUDE_CONFIG_DIR/projects/$(mangle "$cwd")"
   if [ "$layout" = "sessions" ]; then
     mkdir -p "$proj/sessions"
     file="$proj/sessions/$sid.jsonl"
