@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+echo "kitty $*" >> "${SHIM_LOG:-/dev/null}"
+exit 0

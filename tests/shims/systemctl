@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+echo "systemctl $*" >> "${SHIM_LOG:-/dev/null}"
+if [ "${FAKE_SYSTEMCTL_ABSENT:-0}" = "1" ]; then exit 1; fi
+exit 0

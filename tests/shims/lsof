@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# lsof shim: answers `lsof -a -p <pid> -d cwd -Fn` from FAKE_CWD_TABLE
+# (TSV: pid<TAB>cwd).
+pid=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "-p" ] && pid="$a"
+  prev="$a"
+done
+[ -n "${FAKE_CWD_TABLE:-}" ] && [ -f "$FAKE_CWD_TABLE" ] || exit 1
+cwd=$(awk -F'\t' -v p="$pid" '$1==p{print $2; exit}' "$FAKE_CWD_TABLE")
+[ -n "$cwd" ] || exit 1
+printf 'p%s\nn%s\n' "$pid" "$cwd"

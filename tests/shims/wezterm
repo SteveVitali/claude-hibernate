@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+echo "wezterm $*" >> "${SHIM_LOG:-/dev/null}"
+exit 0

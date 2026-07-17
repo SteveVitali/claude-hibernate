@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+echo "crontab $*" >> "${SHIM_LOG:-/dev/null}"
+case "${1:-}" in
+  -l) [ -n "${FAKE_CRONTAB:-}" ] && [ -f "$FAKE_CRONTAB" ] && cat "$FAKE_CRONTAB"; exit 0 ;;
+  -)  cat > "${FAKE_CRONTAB:-/dev/null}" ;;
+esac
+exit 0

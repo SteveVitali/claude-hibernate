@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+echo "alacritty $*" >> "${SHIM_LOG:-/dev/null}"
+exit 0

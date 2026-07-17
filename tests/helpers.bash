@@ -1,0 +1,110 @@
+# Shared test helpers. Every test runs against fully isolated state:
+# CLAUDE_CONFIG_DIR / CLAUDE_HIBERNATE_STATE_DIR / XDG_STATE_HOME point into a
+# per-test tmpdir, and PATH is prepended with tests/shims (fake ps/lsof/tmux/
+# claude/launchctl/systemctl/crontab/terminal CLIs). No test ever touches the
+# real ~/.claude, real state, or real processes.
+
+setup_isolated_env() {
+  TESTTMP=$(mktemp -d "${TMPDIR:-/tmp}/ch-test.XXXXXX")
+  export TESTTMP
+  CH_SCRIPT="$BATS_TEST_DIRNAME/../scripts/claude-hibernate.sh"
+  export CH_SCRIPT
+
+  export PATH="$BATS_TEST_DIRNAME/shims:$PATH"
+  export CLAUDE_CONFIG_DIR="$TESTTMP/claude"
+  export CLAUDE_HIBERNATE_STATE_DIR="$TESTTMP/state"
+  export XDG_STATE_HOME="$TESTTMP/xdg"
+  export CLAUDE_HIBERNATE_LAUNCHD_DIR="$TESTTMP/launchd"
+  export CLAUDE_HIBERNATE_SYSTEMD_DIR="$TESTTMP/systemd"
+  export SHIM_LOG="$TESTTMP/shim.log"
+  export FAKE_PS_TABLE="$TESTTMP/ps.tsv"
+  export FAKE_CWD_TABLE="$TESTTMP/cwd.tsv"
+  export FAKE_PPID_TABLE="$TESTTMP/ppid.tsv"
+  export FAKE_CRONTAB="$TESTTMP/crontab.txt"
+  unset CLAUDE_HIBERNATE_FILE CLAUDE_HIBERNATE_LAUNCHER CLAUDE_HIBERNATE_TRIGGER
+  unset CLAUDE_HIBERNATE_OSA_CMD FAKE_PPID_DEFAULT FAKE_SYSTEMCTL_ABSENT TMUX
+
+  mkdir -p "$CLAUDE_CONFIG_DIR/projects" "$TESTTMP/launchd" "$TESTTMP/systemd" "$TESTTMP/xdg"
+  : > "$FAKE_PS_TABLE"
+  : > "$FAKE_CWD_TABLE"
+  : > "$FAKE_PPID_TABLE"
+  : > "$SHIM_LOG"
+}
+
+teardown_isolated_env() {
+  if [ -n "${FAKE_PROC_PIDS:-}" ]; then
+    # shellcheck disable=SC2086
+    kill $FAKE_PROC_PIDS 2>/dev/null || true
+    FAKE_PROC_PIDS=""
+  fi
+  [ -n "${TESTTMP:-}" ] && rm -rf "$TESTTMP"
+}
+
+mangle() {
+  python3 -c 'import sys; print("".join(c if c.isalnum() else "-" for c in sys.argv[1]))' "$1"
+}
+
+# add_proc <pid> <comm> <args> <cwd> — register a fake process.
+add_proc() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$FAKE_PS_TABLE"
+  printf '%s\t%s\n' "$1" "$4" >> "$FAKE_CWD_TABLE"
+}
+
+# make_transcript <cwd> <sid> <age-seconds> [title] [layout]
+# layout: "flat" (default) or "sessions"
+make_transcript() {
+  local cwd="$1" sid="$2" age="${3:-0}" title="${4:-}" layout="${5:-flat}"
+  local proj="$CLAUDE_CONFIG_DIR/projects/$(mangle "$cwd")" file
+  if [ "$layout" = "sessions" ]; then
+    mkdir -p "$proj/sessions"
+    file="$proj/sessions/$sid.jsonl"
+  else
+    mkdir -p "$proj"
+    file="$proj/$sid.jsonl"
+  fi
+  {
+    printf '{"type":"mode","mode":"normal","sessionId":"%s"}\n' "$sid"
+    [ -n "$title" ] && printf '{"type":"ai-title","aiTitle":"%s","sessionId":"%s"}\n' "$title" "$sid"
+  } > "$file"
+  python3 -c 'import os, sys, time
+t = time.time() - float(sys.argv[2])
+os.utime(sys.argv[1], (t, t))' "$file" "$age"
+}
+
+# start_real_proc <cwd> — spawn a real sleeping process with the given cwd
+# (needed on Linux, where pid_cwd reads /proc/<pid>/cwd for real pids).
+# Prints the pid; registers it for teardown cleanup.
+start_real_proc() {
+  local cwd="$1" pid
+  ( cd "$cwd" && exec sleep 300 ) &
+  pid=$!
+  FAKE_PROC_PIDS="${FAKE_PROC_PIDS:-} $pid"
+  printf '%s\n' "$pid"
+}
+
+# write_snapshot_fixture <file> <session-json>...
+write_snapshot_fixture() {
+  local file="$1"; shift
+  mkdir -p "$(dirname "$file")"
+  {
+    printf '{"schema":2,"tool_version":"test","snapshot_at":"2026-07-16T00:00:00-04:00",'
+    printf '"scope":"all","trigger":"manual","count":%d,"sessions":[' "$#"
+    local first=1 s
+    for s in "$@"; do
+      [ "$first" = "1" ] || printf ','
+      printf '%s' "$s"
+      first=0
+    done
+    printf ']}\n'
+  } > "$file"
+}
+
+session_json() {
+  # session_json <cwd> <sid> [flags-space-joined]
+  local flags_json="[]"
+  if [ -n "${3:-}" ]; then
+    flags_json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "$3")
+  fi
+  printf '{"session_id":"%s","cwd":"%s","branch":"main","summary":"s","flags":%s,"source":"heuristic"}' \
+    "$2" "$1" "$flags_json"
+}

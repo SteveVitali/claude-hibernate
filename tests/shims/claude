@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+echo "claude $*" >> "${SHIM_LOG:-/dev/null}"
+case "${1:-}" in
+  --version) echo "9.9.9 (Claude Code)" ;;
+esac
+exit 0

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# ps shim for tests. Serves exactly the call shapes claude-hibernate.sh uses,
+# backed by FAKE_PS_TABLE (TSV: pid<TAB>comm<TAB>args) and FAKE_PPID_TABLE
+# (TSV: pid<TAB>ppid; unknown pids get FAKE_PPID_DEFAULT, default 1).
+argstr="$*"
+table="${FAKE_PS_TABLE:-}"
+case "$argstr" in
+  "-axww -o pid=,comm=")
+    [ -f "$table" ] && awk -F'\t' '{print $1" "$2}' "$table"
+    ;;
+  "-axww -o pid=,args=")
+    [ -f "$table" ] && awk -F'\t' '{print $1" "$3}' "$table"
+    ;;
+  "-p "*" -ww -o args=")
+    [ -f "$table" ] && awk -F'\t' -v p="$2" '$1==p{print $3}' "$table"
+    ;;
+  "-p "*" -ww -o comm=")
+    [ -f "$table" ] && awk -F'\t' -v p="$2" '$1==p{print $2}' "$table"
+    ;;
+  "-o ppid= -p "*)
+    pid="$4"
+    if [ -n "${FAKE_PPID_TABLE:-}" ] && [ -f "$FAKE_PPID_TABLE" ] \
+       && awk -F'\t' -v p="$pid" '$1==p{found=1} END{exit !found}' "$FAKE_PPID_TABLE"; then
+      awk -F'\t' -v p="$pid" '$1==p{print $2; exit}' "$FAKE_PPID_TABLE"
+    else
+      echo "${FAKE_PPID_DEFAULT:-1}"
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+exit 0
