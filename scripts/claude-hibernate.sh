@@ -406,6 +406,8 @@ collect_running() {
       [ -d "$PROJECTS_DIR/$mangled" ] || continue
     fi
     args=$(pid_args "$pid")
+    # Intentional word-splitting of args; set -f guards against glob expansion.
+    set -f
     # shellcheck disable=SC2086
     flags=$(capture_flags $args)
     sid=""
@@ -416,6 +418,7 @@ collect_running() {
       # shellcheck disable=SC2086
       sid=$(args_resume_sid $args) || sid=""
     fi
+    set +f
     printf '%s|%s|%s|%s|%s\n' "$pid" "$source" "$flags" "$sid" "$cwd" >> "$raw"
   done < "$cand"
 
@@ -659,7 +662,9 @@ PY
 resume_cmd() {
   # $1=sid $2=flags — the claude invocation (no cd; for cwd-aware backends).
   local out="claude --resume $1" f
+  set -f
   for f in $2; do out="$out $(printf '%q' "$f")"; done
+  set +f
   [ "$FORK" = "1" ] && out="$out --fork-session"
   printf '%s' "$out"
 }
