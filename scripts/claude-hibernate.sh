@@ -563,7 +563,7 @@ write_snapshot() {
   recs=$(mktemp "${TMPDIR:-/tmp}/ch_snap.XXXXXX")
   cat > "$recs"
   SNAP_FILE="$SNAPSHOT_FILE" HIST_DIR="$HISTORY_DIR" HIST_KEEP="$HISTORY_KEEP" \
-  SCOPE="$FILTER_MODE" TRIGGER="${SNAPSHOT_TRIGGER:-manual}" \
+  SCOPE="$FILTER_MODE" TRIGGER="${CLAUDE_HIBERNATE_TRIGGER:-manual}" \
   TOOL_VERSION="$CLAUDE_HIBERNATE_VERSION" python3 - "$recs" <<'PY'
 import datetime, glob, json, os, shutil, sys
 
@@ -965,10 +965,13 @@ for s in doc.get("sessions", []):
 PY
 }
 
+WAKE_RECFILE=""
 cmd_wake() {
   local recfile
   recfile=$(mktemp "${TMPDIR:-/tmp}/ch_wake.XXXXXX")
-  trap 'rm -f "$recfile"' EXIT
+  WAKE_RECFILE="$recfile"
+  # shellcheck disable=SC2064
+  trap 'rm -f "$WAKE_RECFILE"' EXIT
 
   if [ "$LIVE" = "1" ]; then
     if [ "$DRY_RUN" = "0" ] && [ "$FORK" = "0" ]; then
@@ -1230,6 +1233,12 @@ cmd_auto() {
   </array>
   <key>StartInterval</key><integer>$((AUTO_INTERVAL * 60))</integer>
   <key>RunAtLoad</key><false/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CLAUDE_HIBERNATE_TRIGGER</key><string>auto</string>
+    <key>CLAUDE_HIBERNATE_STATE_DIR</key><string>$STATE_DIR</string>
+    <key>CLAUDE_CONFIG_DIR</key><string>$CLAUDE_DIR</string>
+  </dict>
   <key>StandardOutPath</key><string>$STATE_DIR/auto.log</string>
   <key>StandardErrorPath</key><string>$STATE_DIR/auto.log</string>
 </dict>
@@ -1247,6 +1256,9 @@ Description=claude-hibernate periodic snapshot
 
 [Service]
 Type=oneshot
+Environment=CLAUDE_HIBERNATE_TRIGGER=auto
+Environment=CLAUDE_HIBERNATE_STATE_DIR=$STATE_DIR
+Environment=CLAUDE_CONFIG_DIR=$CLAUDE_DIR
 ExecStart=/bin/bash $script hibernate --all --quiet
 UNIT
           cat > "$SYSTEMD_DIR/claude-hibernate-auto.timer" <<UNIT
@@ -1266,7 +1278,7 @@ UNIT
           ;;
         cron)
           { crontab -l 2>/dev/null | grep -v "claude-hibernate-auto"; \
-            echo "*/$AUTO_INTERVAL * * * * /bin/bash $script hibernate --all --quiet $CRON_MARK"; } | crontab - \
+            echo "*/$AUTO_INTERVAL * * * * CLAUDE_HIBERNATE_TRIGGER=auto CLAUDE_HIBERNATE_STATE_DIR=$STATE_DIR CLAUDE_CONFIG_DIR=$CLAUDE_DIR /bin/bash $script hibernate --all --quiet $CRON_MARK"; } | crontab - \
             || die "Failed to install crontab entry."
           info "Auto-snapshot enabled: every $AUTO_INTERVAL min via cron."
           ;;
