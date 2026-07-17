@@ -900,21 +900,21 @@ print_session_table() {
   # stdin: collect_running records. $1 = "live" to include the PID column.
   local mode="${1:-snapshot}" pid cwd sid branch source flags summary short_cwd
   if [ "$mode" = "live" ]; then
-    printf '%-7s  %-30s  %-36s  %-20s  %-5s  %-24s  %s\n' "PID" "CWD" "SESSION ID" "BRANCH" "SRC" "FLAGS" "SUMMARY"
-    printf '%-7s  %-30s  %-36s  %-20s  %-5s  %-24s  %s\n' "-------" "------------------------------" \
-      "------------------------------------" "--------------------" "-----" "------------------------" "-------"
+    printf '%-7s  %-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "PID" "CWD" "SESSION ID" "BRANCH" "SRC" "FLAGS" "SUMMARY"
+    printf '%-7s  %-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "-------" "------------------------------" \
+      "------------------------------------" "--------------------" "---------" "------------------------------" "-------"
   else
-    printf '%-30s  %-36s  %-20s  %-5s  %-24s  %s\n' "CWD" "SESSION ID" "BRANCH" "SRC" "FLAGS" "SUMMARY"
-    printf '%-30s  %-36s  %-20s  %-5s  %-24s  %s\n' "------------------------------" \
-      "------------------------------------" "--------------------" "-----" "------------------------" "-------"
+    printf '%-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "CWD" "SESSION ID" "BRANCH" "SRC" "FLAGS" "SUMMARY"
+    printf '%-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "------------------------------" \
+      "------------------------------------" "--------------------" "---------" "------------------------------" "-------"
   fi
   while IFS='|' read -r pid cwd sid branch source flags summary; do
     [ -z "$pid" ] && continue
     short_cwd=$(printf '%s' "$cwd" | sed "s#^$HOME#~#")
     if [ "$mode" = "live" ]; then
-      printf '%-7s  %-30s  %-36s  %-20s  %-5s  %-24s  %s\n' "$pid" "$short_cwd" "$sid" "$branch" "$source" "$flags" "$summary"
+      printf '%-7s  %-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "$pid" "$short_cwd" "$sid" "$branch" "$source" "$flags" "$summary"
     else
-      printf '%-30s  %-36s  %-20s  %-5s  %-24s  %s\n' "$short_cwd" "$sid" "$branch" "$source" "$flags" "$summary"
+      printf '%-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "$short_cwd" "$sid" "$branch" "$source" "$flags" "$summary"
     fi
   done
 }

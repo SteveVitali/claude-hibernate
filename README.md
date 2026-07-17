@@ -25,8 +25,7 @@ Each session comes back **in its original directory, on its original session
 id, with its original launch flags** (`--model`,
 `--dangerously-skip-permissions`, ...), in your terminal of choice.
 
-*(Demo GIF pending — render [`docs/demo.tape`](docs/demo.tape) with
-[vhs](https://github.com/charmbracelet/vhs).)*
+![claude-hibernate demo: hibernate, list, wake --dry-run](docs/demo.gif)
 
 ## Install
 
@@ -179,7 +178,7 @@ Then: *"hibernate my sessions"* / *"wake my sessions"* in any conversation.
 
 ## Related projects
 
-| | needs tmux? | needs pre-setup? | works after the fact? | exact session ids? | platforms |
+| | needs tmux? | needs pre-setup? | rescues already-running sessions? | exact session ids? | platforms |
 |---|---|---|---|---|---|
 | **claude-hibernate** | no | no (hooks optional) | **yes** | yes with hooks; heuristic otherwise | macOS + Linux, 9 terminal backends |
 | [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect) / [continuum](https://github.com/tmux-plugins/tmux-continuum) | yes | yes (plugin) | no | n/a (restores panes, not Claude sessions) | anywhere tmux runs |
