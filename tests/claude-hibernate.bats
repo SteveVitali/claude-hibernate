@@ -265,6 +265,17 @@ print('SNAPSHOT-OK')
   [[ "$output" == *"--model opus"* ]]
 }
 
+@test "T27b: list --live shows running sessions with PID column" {
+  local cwd="$TESTTMP/projLL"; mkdir -p "$cwd"
+  add_proc 3999919 "claude" "claude" "$cwd"
+  make_transcript "$cwd" "$UUID2" 10
+  run "$CH_SCRIPT" list --live --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PID"* ]]
+  [[ "$output" == *"3999919"* ]]
+  [[ "$output" == *"$UUID2"* ]]
+}
+
 # --- Wake (T16, T18, T19, T20) --------------------------------------------------------
 
 @test "T16: wake --dry-run emits cd-quoted resume commands with flags" {
@@ -350,7 +361,7 @@ print('SNAPSHOT-OK')
   if [ "$(uname -s)" != "Darwin" ] || [ ! -d "/Applications/iTerm.app" ]; then
     skip "iTerm2 not installed"
   fi
-  local c1="$TESTTMP/i1" c2="$TESTTMP/i2" c3="$TESTTMP/i3"; mkdir -p "$c1" "$c2" "$c3"
+  local c1="$TESTTMP/i1" c2="$TESTTMP/i2" c3="$TESTTMP/i3 \"q\""; mkdir -p "$c1" "$c2" "$c3"
   write_snapshot_fixture "$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json" \
     "$(session_json "$c1" "$UUID1")" "$(session_json "$c2" "$UUID2")" "$(session_json "$c3" "$UUID3")"
   export CLAUDE_HIBERNATE_OSA_CMD=cat
@@ -361,6 +372,8 @@ print('SNAPSHOT-OK')
   [ "$(printf '%s\n' "$output" | grep -c 'split horizontally')" -eq 1 ]
   [ "$(printf '%s\n' "$output" | grep -c 'split vertically')" -eq 1 ]
   [ "$(printf '%s\n' "$output" | grep -c 'write text')" -eq 3 ]
+  # cwd double quotes: %q shell-escapes to \" then osa_escape doubles to \\\"
+  [[ "$output" == *'\\\"q\\\"'* ]]
 }
 
 @test "T23: launcher resolution — env var honored; explicit unavailable launcher fails" {

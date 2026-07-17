@@ -102,10 +102,8 @@ write_snapshot_fixture() {
 
 session_json() {
   # session_json <cwd> <sid> [flags-space-joined]
-  local flags_json="[]"
-  if [ -n "${3:-}" ]; then
-    flags_json=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "$3")
-  fi
-  printf '{"session_id":"%s","cwd":"%s","branch":"main","summary":"s","flags":%s,"source":"heuristic"}' \
-    "$2" "$1" "$flags_json"
+  python3 -c 'import json, sys
+print(json.dumps({"session_id": sys.argv[2], "cwd": sys.argv[1], "branch": "main",
+                  "summary": "s", "flags": sys.argv[3].split() if len(sys.argv) > 3 else [],
+                  "source": "heuristic"}), end="")' "$1" "$2" ${3:+"$3"}
 }

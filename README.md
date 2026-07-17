@@ -25,6 +25,9 @@ Each session comes back **in its original directory, on its original session
 id, with its original launch flags** (`--model`,
 `--dangerously-skip-permissions`, ...), in your terminal of choice.
 
+*(Demo GIF pending — render [`docs/demo.tape`](docs/demo.tape) with
+[vhs](https://github.com/charmbracelet/vhs).)*
+
 ## Install
 
 **curl:**
@@ -174,6 +177,53 @@ ln -s /path/to/claude-hibernate ~/.claude/skills/claude-hibernate
 
 Then: *"hibernate my sessions"* / *"wake my sessions"* in any conversation.
 
+## Related projects
+
+| | needs tmux? | needs pre-setup? | works after the fact? | exact session ids? | platforms |
+|---|---|---|---|---|---|
+| **claude-hibernate** | no | no (hooks optional) | **yes** | yes with hooks; heuristic otherwise | macOS + Linux, 9 terminal backends |
+| [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect) / [continuum](https://github.com/tmux-plugins/tmux-continuum) | yes | yes (plugin) | no | n/a (restores panes, not Claude sessions) | anywhere tmux runs |
+| tmux-assistant-resurrect | yes | yes (plugin) | no | yes (parses pane content) | tmux only |
+| agent-resume-style wrappers | no | yes (must launch claude through the wrapper) | no | yes | varies |
+
+If you already live entirely inside tmux with resurrect/continuum configured,
+a tmux-centric tool restores your whole layout and is the better fit — pair it
+with `claude --continue` per pane. `claude-hibernate` is for everyone else:
+no wrapper, no plugin, works on sessions that are *already running* when you
+first install it.
+
+## FAQ
+
+**Why not just `claude --continue`?** It resumes only the most recent session
+*per directory*, you must remember which directories were live, and it can't
+disambiguate N concurrent sessions in one worktree. `wake` restores all of
+them, unattended.
+
+**Will this break when Claude Code updates?** Possibly — transcript internals
+are an unsupported surface. That's why `doctor` exists, why hook-tracked
+sessions bypass the heuristics entirely, and why every heuristic degrades
+soft (empty summary, `heuristic` source tag) rather than failing.
+
+**macOS asked me to allow Automation on first wake.** That's the one-time
+osascript → iTerm2/Terminal permission prompt; approve it and wake proceeds.
+
+**Why bash?** Zero-install portability: one file, runs on the macOS system
+bash (3.2) and any Linux, with python3 only for JSON.
+
+**Does hibernate stop the sessions?** No — it's a snapshot, not a freeze.
+Your shutdown kills the processes; the snapshot is what lets `wake` bring
+them back.
+
+**What about Codex / other agents?** Out of scope for 1.0 — see Roadmap.
+
+## Roadmap
+
+Deliberately out of scope for 1.0, candidates for later: waking into the
+previous *model/permission state* beyond captured flags, Ghostty automation
+(not scriptable yet — use tmux inside Ghostty), Codex/other-agent support,
+Windows/WSL, and restoring full terminal layouts (use tmux-resurrect for
+that).
+
 ## Caveats
 
 - **Unsupported surface**: Anthropic documents transcript internals as subject
@@ -186,6 +236,15 @@ Then: *"hibernate my sessions"* / *"wake my sessions"* in any conversation.
   overrides by branching to fresh ids).
 - Flag capture reads process args, which Linux Claude rewrites — on Linux,
   flags come back only for sessions tracked via hooks.
+
+## Uninstall
+
+```bash
+claude-hibernate auto disable     # remove launchd/systemd/cron job, if enabled
+claude-hibernate hooks uninstall  # remove Claude Code hooks, if installed
+rm -f ~/.local/bin/claude-hibernate            # or: brew uninstall claude-hibernate
+rm -rf ~/.local/state/claude-hibernate         # snapshots + history
+```
 
 ## Development
 
