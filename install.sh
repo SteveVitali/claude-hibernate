@@ -1,11 +1,11 @@
 #!/bin/bash
 # Installer for claude-hibernate. Works two ways:
 #   - from a clone:   ./install.sh
-#   - via curl:       curl -fsSL https://raw.githubusercontent.com/vitalyster/claude-hibernate/main/install.sh | bash
+#   - via curl:       curl -fsSL https://raw.githubusercontent.com/SteveVitali/claude-hibernate/main/install.sh | bash
 # Installs a single self-contained bash script; no other artifacts.
 set -eu
 
-REPO_RAW="${CLAUDE_HIBERNATE_RAW_URL:-https://raw.githubusercontent.com/vitalyster/claude-hibernate/main}"
+REPO_RAW="${CLAUDE_HIBERNATE_RAW_URL:-https://raw.githubusercontent.com/SteveVitali/claude-hibernate/main}"
 PREFIX="${CLAUDE_HIBERNATE_PREFIX:-$HOME/.local/bin}"
 TARGET="$PREFIX/claude-hibernate"
 

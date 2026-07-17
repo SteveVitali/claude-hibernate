@@ -1,5 +1,7 @@
 # claude-hibernate
 
+[![CI](https://github.com/SteveVitali/claude-hibernate/actions/workflows/ci.yml/badge.svg)](https://github.com/SteveVitali/claude-hibernate/actions/workflows/ci.yml)
+
 Hibernate your running Claude Code sessions before shutdown; wake them after
 reboot.
 
@@ -7,92 +9,194 @@ Claude Code does not record which sessions are currently running — a machine
 shutdown kills every session process, and after reboot you're left
 reconstructing what was open where. `claude-hibernate` is OS hibernation for
 those sessions: write the running set to disk before power-off, restore it at
-boot. Two modes, decoupled by a snapshot file so waking survives a full
-power-off:
+boot.
 
-- **`hibernate`** — detect every running `claude` process, resolve each to its
-  working directory, git branch, and newest transcript, and capture the set to
-  a snapshot file.
-- **`wake`** — reopen every snapshotted session, resumed in its original
-  directory: a 2-column pane grid in a new iTerm2 window, Terminal.app tabs as
-  fallback, or printed commands to paste anywhere.
+```
+$ claude-hibernate hibernate --all
+Hibernated 8 session(s) (scope=all) to ~/.local/state/claude-hibernate/snapshot.json
+
+  ... reboot ...
+
+$ claude-hibernate wake
+Waking sessions as a 2-column pane grid in a new iTerm2 window...
+```
+
+Each session comes back **in its original directory, on its original session
+id, with its original launch flags** (`--model`,
+`--dangerously-skip-permissions`, ...), in your terminal of choice.
 
 ## Install
 
+**curl:**
+
 ```bash
-git clone https://github.com/SteveVitali/claude-hibernate.git ~/claude-hibernate
+curl -fsSL https://raw.githubusercontent.com/SteveVitali/claude-hibernate/main/install.sh | bash
 ```
 
-Use it directly as a CLI:
+**Homebrew** (via tap):
 
 ```bash
-~/claude-hibernate/scripts/claude-hibernate.sh hibernate
+brew install SteveVitali/tap/claude-hibernate
 ```
 
-Or as an [Agent Skill](https://agentskills.io) — the repo root doubles as a
-skill directory (`SKILL.md`), so Claude Code can drive it conversationally:
+**Manual** — it's one self-contained bash script:
 
 ```bash
-ln -s ~/claude-hibernate ~/.claude/skills/claude-hibernate
+git clone https://github.com/SteveVitali/claude-hibernate.git
+cp claude-hibernate/scripts/claude-hibernate.sh ~/.local/bin/claude-hibernate
+```
+
+Requires `bash` 3.2+ (macOS system bash works), `python3`, and standard Unix
+tools. Then:
+
+```bash
+claude-hibernate doctor   # verify your environment end-to-end
+```
+
+## Quick start
+
+```bash
+# --- Before shutdown ---
+claude-hibernate hibernate --all       # capture every session on the machine
+claude-hibernate hibernate             # ... or just this repo's worktrees
+claude-hibernate hibernate --dry-run   # preview the table; writes nothing
+
+# --- After reboot ---
+claude-hibernate list                  # see what's in the snapshot
+claude-hibernate wake --dry-run        # print the resume commands first
+claude-hibernate wake                  # reopen + resume everything
+
+# --- Optional: set and forget ---
+claude-hibernate hooks install         # exact session tracking (see below)
+claude-hibernate auto enable           # snapshot every 10 min, forever
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `hibernate` | Capture running sessions to the snapshot file |
+| `wake` | Reopen + resume every snapshotted session |
+| `list` | Show the snapshot (`--live`: currently-running sessions) |
+| `doctor` | Verify environment assumptions; `ok`/`warn`/`FAIL` per check |
+| `hooks install\|uninstall\|status` | Exact session tracking via Claude Code hooks |
+| `auto enable\|disable\|status` | Periodic auto-snapshot (launchd/systemd/cron) |
+
+Scope flags (`hibernate`, `list --live`, `wake --live`): `--repo` (current
+repo's worktrees, default), `--here` (`$PWD` only), `--all` (whole machine).
+
+Wake flags: `--dry-run` (print commands), `--fork` (resume with
+`--fork-session`, fresh ids), `--live` (source running sessions instead of the
+snapshot), `--launcher <name>` (force a terminal backend), `--quiet`.
+
+## How detection works
+
+Finding "running Claude Code sessions" is genuinely tricky — `pgrep -x claude`
+misses most real installs. The process is named after the *version* (e.g.
+`2.1.202`) for native installs, and on Linux Claude rewrites both the process
+name and command line. `claude-hibernate` layers four classification rules:
+
+1. **Name** — the process basenames to `claude` (Homebrew/npm on macOS).
+2. **Binary path** — a version-shaped name whose executable path contains
+   `claude` (native installer).
+3. **Project correlation** — a version-shaped name whose working directory
+   maps to a real `~/.claude/projects/<mangled-cwd>` directory.
+4. **Args** — the command line starts with `claude` (belt and braces).
+
+Each surviving process is mapped to its cwd (`lsof` / `/proc`), git branch,
+and session id. Session ids are resolved with three precedence levels:
+
+1. **Hook records** (exact) — if you ran `claude-hibernate hooks install`,
+   Claude Code itself reports each session's id at startup via a
+   `SessionStart` hook. Zero guessing.
+2. **`--resume <uuid>` in the process args** (exact) — visible on macOS.
+3. **Newest transcript heuristic** — the N newest `.jsonl` transcripts in the
+   project directory map to the N processes running there. Right in practice;
+   ambiguous only when several sessions share one directory.
+
+`hibernate` records all of it to the snapshot; `wake` reads only the snapshot
+(the processes are gone by then). The `SRC` column in `list`/`--dry-run`
+output tells you which method resolved each session (`hook` vs `heuristic`).
+
+## Terminal launchers
+
+`wake` auto-detects your terminal, or force one with `--launcher` /
+`CLAUDE_HIBERNATE_LAUNCHER`:
+
+| Launcher | Platform | Behavior |
+|---|---|---|
+| `tmux` | anywhere | Windows in your current session, or a detached `claude-wake` session |
+| `iterm2` | macOS | 2-column pane grid in one new window |
+| `terminal` | macOS | One Terminal.app window per session |
+| `kitty` / `wezterm` / `alacritty` | any | OS windows / native tabs per session |
+| `gnome-terminal` / `konsole` | Linux | Tabs per session |
+| `print` | anywhere | Just prints the `cd … && claude --resume …` commands |
+
+Inside tmux, tmux always wins. Everything falls back to `print` — wake never
+strands you.
+
+## Auto-snapshot
+
+```bash
+claude-hibernate auto enable              # every 10 minutes
+claude-hibernate auto enable --interval 5
+claude-hibernate auto status
+claude-hibernate auto disable
+```
+
+Installs a launchd agent (macOS), systemd user timer, or crontab entry
+(Linux) running `hibernate --all --quiet`. Snapshots are cheap, atomic, and
+keep 10 timestamped generations in `history/` — so even an unplanned power
+loss costs you at most the last interval.
+
+## State layout
+
+```
+${XDG_STATE_HOME:-~/.local/state}/claude-hibernate/
+├── snapshot.json    # current snapshot (schema 2, atomic writes)
+├── history/         # last 10 timestamped snapshots
+└── live/            # hook-maintained per-pid session records
+```
+
+Overrides: `CLAUDE_HIBERNATE_STATE_DIR`, `CLAUDE_HIBERNATE_FILE`,
+`CLAUDE_CONFIG_DIR`, `CLAUDE_HIBERNATE_HISTORY_KEEP`. A legacy v0 snapshot
+(`~/.local/state/claude-hibernate.json`) is still read if no new-style
+snapshot exists.
+
+## Using as an Agent Skill
+
+The repo doubles as a [skill directory](https://agentskills.io) (`SKILL.md`),
+so Claude Code can drive it conversationally:
+
+```bash
+ln -s /path/to/claude-hibernate ~/.claude/skills/claude-hibernate
 ```
 
 Then: *"hibernate my sessions"* / *"wake my sessions"* in any conversation.
 
-## Usage
-
-```bash
-# --- Before shutdown ---
-scripts/claude-hibernate.sh hibernate            # this repo's worktrees (default)
-scripts/claude-hibernate.sh hibernate --all      # every Claude session on the machine
-scripts/claude-hibernate.sh hibernate --here     # sessions under $PWD only
-scripts/claude-hibernate.sh hibernate --dry-run  # preview table; writes nothing
-
-# --- After reboot ---
-scripts/claude-hibernate.sh wake             # opens a pane per session, resuming each
-scripts/claude-hibernate.sh wake --dry-run   # just print the resume commands first
-scripts/claude-hibernate.sh wake --fork      # resume with --fork-session (new ids)
-
-# --- Source LIVE sessions instead of the snapshot file ---
-scripts/claude-hibernate.sh wake --live --dry-run  # paste-able `cd ... && claude --resume ...` lines
-scripts/claude-hibernate.sh wake --live --fork     # open forked duplicates of running sessions
-```
-
-Snapshot file: `${XDG_STATE_HOME:-~/.local/state}/claude-hibernate.json`
-(override with `CLAUDE_HIBERNATE_FILE`; one `.prev` backup generation is kept).
-
-## How it works
-
-Three signals, cross-referenced:
-
-1. **Live processes** — `pgrep -x claude` (on macOS/BSD this auto-excludes the
-   session you are typing in).
-2. **Working directory** — `lsof -p <pid> -d cwd` maps each process to its cwd.
-3. **Transcript** — the newest `.jsonl` in the matching
-   `~/.claude/projects/<mangled-cwd>/` folder is that process's session; when
-   several sessions share a directory, the N newest transcripts map to the N
-   processes there.
-
-`hibernate` records this to the snapshot file; `wake` reads *only* the file
-(the live processes are gone by then — except with `--live`, which re-runs the
-detection instead).
-
 ## Caveats
 
-- **Unsupported surface**: Anthropic documents the transcript format as
-  internal and subject to change on any release. This tool touches it as
-  lightly as possible (filenames for session ids, best-effort first-line
-  summary), but a Claude Code update can still break detection — re-verify
-  with `hibernate --dry-run` after upgrades.
-- Waking while the original sessions are still running attaches two `claude`
-  processes to the same session id — pass `--fork` (and `wake --live` refuses
-  to run without `--dry-run` or `--fork` for exactly this reason).
-- The pane/tab automation is macOS-only (iTerm2/Terminal via `osascript`);
-  `wake --dry-run` prints portable commands everywhere else.
-- Requires `bash` 3.2+, `python3`, and standard Unix tools.
+- **Unsupported surface**: Anthropic documents transcript internals as subject
+  to change on any release. This tool touches them minimally (filenames for
+  session ids, best-effort summaries), and `hooks install` avoids the
+  heuristics entirely — but a Claude Code update can still break detection.
+  `claude-hibernate doctor` after upgrades tells you exactly what still works.
+- Waking while the original sessions still run would attach two processes to
+  one session id — `wake` detects this and skips those sessions (`--fork`
+  overrides by branching to fresh ids).
+- Flag capture reads process args, which Linux Claude rewrites — on Linux,
+  flags come back only for sessions tracked via hooks.
 
-See [`SKILL.md`](SKILL.md) for the full procedure and
-[`scripts/claude-hibernate.sh --help`](scripts/claude-hibernate.sh) for
-complete flag documentation.
+## Development
+
+```bash
+shellcheck -x scripts/claude-hibernate.sh   # lint
+bats tests/                                 # 39 tests, fully isolated
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/SPEC.md](docs/SPEC.md) for
+architecture and design decisions, and [RELEASING.md](RELEASING.md) for the
+release process.
 
 ## Related
 

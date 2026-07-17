@@ -4,8 +4,8 @@
 # filled in for each tagged release.
 class ClaudeHibernate < Formula
   desc "Hibernate & wake Claude Code sessions across reboots"
-  homepage "https://github.com/vitalyster/claude-hibernate"
-  url "https://github.com/vitalyster/claude-hibernate/archive/refs/tags/v1.0.0.tar.gz"
+  homepage "https://github.com/SteveVitali/claude-hibernate"
+  url "https://github.com/SteveVitali/claude-hibernate/archive/refs/tags/v1.0.0.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "MIT"
 

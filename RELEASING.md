@@ -20,16 +20,16 @@ Semver. The single source of truth is `CLAUDE_HIBERNATE_VERSION` in
 5. Compute the release tarball digest and update `Formula/claude-hibernate.rb`:
 
    ```bash
-   curl -fsSL https://github.com/vitalyster/claude-hibernate/archive/refs/tags/v1.0.0.tar.gz | shasum -a 256
+   curl -fsSL https://github.com/SteveVitali/claude-hibernate/archive/refs/tags/v1.0.0.tar.gz | shasum -a 256
    ```
 
    Set `url` to the new tag and `sha256` to the digest, then commit.
 
 6. If publishing via a Homebrew tap, copy `Formula/claude-hibernate.rb` into
-   the tap repo (e.g. `vitalyster/homebrew-tap`), then:
+   the tap repo (e.g. `SteveVitali/homebrew-tap`), then:
 
    ```bash
-   brew install vitalyster/tap/claude-hibernate
+   brew install SteveVitali/tap/claude-hibernate
    claude-hibernate --version
    ```
 
