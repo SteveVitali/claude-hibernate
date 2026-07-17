@@ -74,13 +74,15 @@ os.utime(sys.argv[1], (t, t))' "$file" "$age"
 
 # start_real_proc <cwd> — spawn a real sleeping process with the given cwd
 # (needed on Linux, where pid_cwd reads /proc/<pid>/cwd for real pids).
-# Prints the pid; registers it for teardown cleanup.
+# Sets REAL_PROC_PID; registers the pid for teardown cleanup. Must NOT be
+# called in a command substitution: the pid registration would be lost in the
+# subshell. Stdio is detached (and bats' fd 3 closed) so nothing holds the
+# test's output pipes open while the process sleeps.
 start_real_proc() {
-  local cwd="$1" pid
-  ( cd "$cwd" && exec sleep 300 ) &
-  pid=$!
-  FAKE_PROC_PIDS="${FAKE_PROC_PIDS:-} $pid"
-  printf '%s\n' "$pid"
+  local cwd="$1"
+  ( cd "$cwd" && exec sleep 300 ) </dev/null >/dev/null 2>&1 3>&- &
+  REAL_PROC_PID=$!
+  FAKE_PROC_PIDS="${FAKE_PROC_PIDS:-} $REAL_PROC_PID"
 }
 
 # write_snapshot_fixture <file> <session-json>...

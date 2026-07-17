@@ -132,7 +132,7 @@ UUID4="44444444-4444-4444-4444-444444444444"
 @test "T9: hook live record beats everything; stale records are pruned" {
   local cwd="$TESTTMP/projH"; mkdir -p "$cwd"
   local pid
-  pid=$(start_real_proc "$cwd")
+  start_real_proc "$cwd"; pid=$REAL_PROC_PID
   add_proc "$pid" "claude" "claude" "$cwd"
   make_transcript "$cwd" "$UUID1" 10
   make_transcript "$cwd" "$UUID2" 500
