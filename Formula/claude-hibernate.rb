@@ -6,7 +6,7 @@ class ClaudeHibernate < Formula
   desc "Hibernate & wake Claude Code sessions across reboots"
   homepage "https://github.com/SteveVitali/claude-hibernate"
   url "https://github.com/SteveVitali/claude-hibernate/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  sha256 "bc9b6206ffe355e539bdbb5dfdbaf5ba000d9814046085a486272ff23ba6c0c8"
   license "MIT"
   head "https://github.com/SteveVitali/claude-hibernate.git", branch: "main"
 
