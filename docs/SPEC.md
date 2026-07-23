@@ -247,6 +247,22 @@ the candidate set. This is portable (works on Linux, unlike relying on BSD pgrep
 behavior) and prevents a session from snapshotting itself when the skill runs inside
 Claude Code.
 
+**Step 2b — infrastructure exclusion.** Since Claude Code 2.1.x a session spins up a
+background helper tree that shares the `claude` process name and thus passes Rule A/B,
+but represents no user session:
+
+- `claude daemon run …` — the session daemon (parented to `launchd`/`init`, cwd is
+  arbitrary, so the newest-transcript heuristic would stamp it with whatever session id
+  is freshest in that dir — the observed false positive).
+- `… --bg-pty-host …` / `… --bg-spare …` — pty-host and spare/claim helpers it forks.
+- The session subprocess a `--bg-pty-host` helper forks carries an ordinary session
+  cmdline and **no marker of its own**, so it is excluded by *ancestry*: any PID with a
+  daemon/`--bg-*` process anywhere in its ancestor chain is dropped.
+
+Detection matches the `daemon` **subcommand token** (2nd argv token) and the internal
+`--bg-*` flags — none of which can appear from a user prompt — so real sessions
+(descended from a login shell, never the daemon) are never excluded. See T5b.
+
 **Step 3 — cwd resolution.** Per candidate PID:
 - Linux: `readlink /proc/<pid>/cwd`
 - macOS/BSD: `lsof -a -p <pid> -d cwd -Fn` (as v0)

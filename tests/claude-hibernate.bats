@@ -93,6 +93,61 @@ UUID4="44444444-4444-4444-4444-444444444444"
   [[ "$output" != *"3999905"* ]]
 }
 
+# --- Infrastructure exclusion (T5b): daemon / bg-pty-host / bg-spare / their
+# subagent children are Claude Code background helpers, not sessions. Each
+# would otherwise pass classification (comm basenames to "claude") and get a
+# session id from the newest-transcript heuristic — the exact false-positive
+# users hit with 2.1.x's daemon architecture.
+
+@test "T5b: 'claude daemon run' is excluded despite a correlating transcript" {
+  local cwd="$TESTTMP/projD"; mkdir -p "$cwd"
+  add_proc 3999910 "claude" "claude daemon run --origin transient" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10
+  run "$CH_SCRIPT" hibernate --all --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"3999910"* ]]
+  [[ "$output" != *"$UUID1"* ]]
+}
+
+@test "T5b: --bg-pty-host and --bg-spare helpers are excluded" {
+  local cwd="$TESTTMP/projP"; mkdir -p "$cwd"
+  add_proc 3999911 "claude" "claude --bg-pty-host /tmp/x.sock 166 25 -- claude --bg-spare y" "$cwd"
+  add_proc 3999912 "claude" "claude bg-spare --bg-spare /tmp/z.sock" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10
+  make_transcript "$cwd" "$UUID2" 20
+  run "$CH_SCRIPT" hibernate --all --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"3999911"* ]]
+  [[ "$output" != *"3999912"* ]]
+}
+
+@test "T5b: a session child of a --bg-pty-host helper is excluded via ancestry" {
+  local cwd="$TESTTMP/projC"; mkdir -p "$cwd"
+  # Parent is a pty-host helper; the child carries a normal session cmdline and
+  # NO marker of its own — it must still be excluded because it descends from
+  # infrastructure (mirrors the real pty-host → forked session process tree).
+  add_proc 3999913 "claude" "claude --bg-pty-host /tmp/a.sock 166 25 -- claude --session-id $UUID2" "$cwd"
+  add_proc 3999914 "claude" "claude --session-id $UUID2 --resume $UUID1 --permission-mode bypassPermissions" "$cwd"
+  printf '3999914\t3999913\n' >> "$FAKE_PPID_TABLE"
+  make_transcript "$cwd" "$UUID1" 10
+  run "$CH_SCRIPT" hibernate --all --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"3999914"* ]]
+}
+
+@test "T5b: a real interactive session is NOT excluded (guards against overreach)" {
+  local cwd="$TESTTMP/projReal"; mkdir -p "$cwd"
+  # Ordinary shell-parented session whose prompt merely mentions "daemon" — the
+  # word is not the subcommand token, so it must survive detection.
+  add_proc 3999915 "claude" "claude --dangerously-skip-permissions restart the daemon" "$cwd"
+  printf '3999915\t4242\n' >> "$FAKE_PPID_TABLE"   # parented to a shell, not the daemon
+  make_transcript "$cwd" "$UUID1" 10
+  run "$CH_SCRIPT" hibernate --all --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"3999915"* ]]
+  [[ "$output" == *"$UUID1"* ]]
+}
+
 # --- Session-id resolution (T6-T9) ---------------------------------------------
 
 @test "T6: two pids in one cwd map to the two newest transcripts" {
