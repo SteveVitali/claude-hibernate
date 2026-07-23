@@ -223,11 +223,34 @@ pid_cwd() {
 
 pid_args() { ps -p "$1" -ww -o args= 2>/dev/null; }
 
-ancestor_pids() {
-  # Space-separated chain: this process and all its ancestors (up to init).
-  # Portable self-exclusion: BSD pgrep excludes ancestors, Linux pgrep does
-  # not — so we never rely on pgrep for this.
-  local pid=$$ out="" i=0
+# is_infra_args: true when a ps args string belongs to Claude Code *background
+# infrastructure* rather than an interactive session. Since Claude Code 2.1.x a
+# session spins up a helper process tree (see docs/SPEC.md §3.2):
+#   - "claude daemon run …"   the (transient or persistent) session daemon
+#   - "… --bg-pty-host …"     pty-host helpers it forks
+#   - "… --bg-spare …"        spare/claim helpers
+# These are spawned by claude itself, carry no user session of their own, and —
+# because the daemon runs from an arbitrary cwd — get misattributed by the
+# newest-transcript heuristic to whatever session id is freshest there. They
+# must never be snapshotted. The `daemon` test matches the subcommand token
+# only (second argv token), so a prompt merely containing the word can't
+# trigger it; the `--bg-*` flags are internal and never appear in prose.
+is_infra_args() {
+  local rest tok2
+  rest=${1#* }          # strip the binary (first token)
+  tok2=${rest%% *}      # second token == subcommand, if any
+  [ "$tok2" = "daemon" ] && return 0
+  case " $1 " in
+    *" --bg-pty-host "*|*" --bg-spare "*) return 0 ;;
+  esac
+  return 1
+}
+
+ancestors_of() {
+  # Space-separated chain: the given pid and all its ancestors (up to init).
+  # Portable: BSD pgrep excludes ancestors, Linux pgrep does not — so we never
+  # rely on pgrep for ancestry.
+  local pid="$1" out="" i=0
   while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ "$i" -lt 64 ]; do
     out="$out $pid"
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
@@ -235,6 +258,21 @@ ancestor_pids() {
     i=$((i + 1))
   done
   printf '%s' "$out"
+}
+
+ancestor_pids() { ancestors_of "$$"; }  # this process + its ancestors (self-exclusion)
+
+# pid_is_infra: true if the pid — or any ancestor — is Claude Code background
+# infrastructure. Walking ancestors (not just the pid) catches the session
+# subprocess a --bg-pty-host forks, which carries no marker of its own but
+# descends from one. Real sessions descend from a login shell, never the
+# daemon, so none are excluded.
+pid_is_infra() {
+  local p
+  for p in $(ancestors_of "$1"); do
+    is_infra_args "$(pid_args "$p")" && return 0
+  done
+  return 1
 }
 
 # claude_pid_of_ancestors: nearest ancestor of THIS process that is a Claude
@@ -396,6 +434,7 @@ collect_running() {
   while IFS="$(printf '\t')" read -r pid needs_corr; do
     [ -z "$pid" ] && continue
     case " $ancestors " in *" $pid "*) continue ;; esac       # self-exclusion
+    pid_is_infra "$pid" && continue                           # daemon/bg-host/subagent
     cwd=$(pid_cwd "$pid")
     [ -z "$cwd" ] && continue
     cwd_allowed "$cwd" || continue

@@ -32,11 +32,18 @@ First stable release. Complete rewrite of the v0 prototype.
 - **Summary extraction** that actually works on current Claude Code
   (`ai-title` > `summary` > first user message; v0 read line 1, which is a
   `{"type":"mode"}` record — nearly always empty).
-- **Packaging**: `install.sh` (curl-able), Homebrew formula, CI
-  (shellcheck + 40 bats tests on macOS + Linux + bash 3.2 parse check).
+- **Packaging**: `install.sh` (curl-able), Homebrew formula (`--HEAD`
+  installable via tap), CI (shellcheck + 44 bats tests on macOS + Linux +
+  bash 3.2 parse check).
 
 ### Fixed
 
+- **Daemon/subagent false positives**: Claude Code 2.1.x runs a background
+  helper tree (`claude daemon`, `--bg-pty-host`, `--bg-spare`) that shares the
+  `claude` process name and was being snapshotted as phantom sessions — the
+  daemon, running from an arbitrary cwd, got a bogus session id from the
+  newest-transcript heuristic. Detection now excludes these and any process
+  descending from them, while leaving real shell-parented sessions untouched.
 - Scope filtering broke for worktree paths containing spaces.
 - Terminal.app fallback claimed "tabs" but opened windows (now documented
   behavior, one window per session).

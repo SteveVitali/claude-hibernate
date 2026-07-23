@@ -8,6 +8,7 @@ class ClaudeHibernate < Formula
   url "https://github.com/SteveVitali/claude-hibernate/archive/refs/tags/v1.0.0.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "MIT"
+  head "https://github.com/SteveVitali/claude-hibernate.git", branch: "main"
 
   depends_on "python@3.12"
 

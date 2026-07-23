@@ -27,18 +27,23 @@ id, with its original launch flags** (`--model`,
 
 ![claude-hibernate demo: hibernate, list, wake --dry-run](docs/demo.gif)
 
+**Why not just `claude --continue`?** It resumes only the *most recent* session per
+directory — so it can't bring back the dozen sessions you had spread across a dozen
+repos, and it can't disambiguate several concurrent sessions in one worktree. `wake`
+restores *all* of them, unattended, each on its own id. ([more in the FAQ](#faq))
+
 ## Install
-
-**curl:**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/SteveVitali/claude-hibernate/main/install.sh | bash
-```
 
 **Homebrew** (via tap):
 
 ```bash
 brew install SteveVitali/tap/claude-hibernate
+```
+
+**curl:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SteveVitali/claude-hibernate/main/install.sh | bash
 ```
 
 **Manual** — it's one self-contained bash script:
@@ -249,7 +254,7 @@ rm -rf ~/.local/state/claude-hibernate         # snapshots + history
 
 ```bash
 shellcheck -x scripts/claude-hibernate.sh   # lint
-bats tests/                                 # 40 tests, fully isolated
+bats tests/                                 # 44 tests, fully isolated
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/SPEC.md](docs/SPEC.md) for
