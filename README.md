@@ -30,7 +30,7 @@ id, with its original launch flags** (`--model`,
 **Why not just `claude --continue`?** It resumes only the *most recent* session per
 directory — so it can't bring back the dozen sessions you had spread across a dozen
 repos, and it can't disambiguate several concurrent sessions in one worktree. `wake`
-restores *all* of them, unattended, each on its own id. ([more in the FAQ](#faq))
+restores *all* of them, unattended, each on its own id ([more in the FAQ](#faq)).
 
 ## Install
 
