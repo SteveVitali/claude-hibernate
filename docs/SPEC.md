@@ -726,3 +726,94 @@ expectations (tests for behavior changes; CI green).
 10. Docs: README, SKILL.md, CHANGELOG, CONTRIBUTING.
 
 Each commit leaves the tool functional (`hibernate`/`wake` never regress mid-sequence).
+
+
+---
+
+## 10. v1.1 addendum (2026-12-04)
+
+Driven by Claude Code 2.1.33x on a real 25-session machine: 12 interactive
+iTerm2 panes, 12 background sessions across 3 config dirs. v1.0 misattributed
+or missed about half of them.
+
+### 10.1 Session registry (primary detection)
+- Source: `<cfg>/sessions/<pid>.json` for each `cfg` in `config_dirs`:
+  `$CLAUDE_CONFIG_DIR`, the sibling dirs `$CLAUDE_CONFIG_DIR-*` that hold
+  `sessions/` or `projects/`, and `CLAUDE_HIBERNATE_CONFIG_DIRS`.
+- A record is live iff `kill -0 pid` succeeds and `procStart` matches the
+  process start from `ps -o lstart` within 2 s. `procStart` is UTC and `ps`
+  prints local time; both readings are accepted.
+- Excluded, and fenced off from the heuristics: `entrypoint` starting with
+  `sdk` (headless `-p` children), kinds other than `interactive`/`bg`, and
+  malformed ids.
+- Registry sessions skip the ancestor self-exclusion. The data is exact, and
+  `hibernate` from inside a session must capture it; the wake duplicate guard
+  also then sees the invoking session as running.
+
+### 10.2 Record & schema changes
+- `collect_running` record: `pid|cwd|sid|branch|source|flags|kind|config_dir|tty|summary`.
+- Snapshot schema 3 adds `boot_id`, per-session `kind`, `config_dir` and
+  `tty`, and an optional top-level `layouts`.
+- Wake records use the ASCII unit separator (`\x1f`), because a tab-IFS
+  `read` collapses empty fields. Shell quoting uses POSIX single quotes
+  (`shq`): bash 3.2's `printf %q` corrupts multibyte characters.
+
+### 10.3 Layouts (`layouts.iterm2`)
+```
+{"captured_at": ..., "windows": [{"frame": [x,y,w,h], "fullscreen": bool, "current_tab": i,
+  "tabs": [{"root": NODE}]}]}
+NODE := {"split": "vertical"|"horizontal", "children": [NODE...]}        (vertical = side by side)
+      | {"cols", "rows", "profile", "font", "tty",
+         ("session_id", "cwd") | ("cwd", "command")}                     (leaf)
+```
+- Capture uses the iTerm2 Python API (`tab.root` split tree, `grid_size`,
+  the session's profile/font, and the `tty` variable), run under
+  `${XDG_DATA_HOME}/claude-hibernate/venv/bin/python` (`iterm setup`).
+  Only `--all` snapshots capture layouts, and only while iTerm2 is running:
+  requesting an API cookie would otherwise launch it.
+- Annotation (system python3): a leaf whose tty matches an interactive
+  session's tty gets `session_id`. Otherwise the tty's foreground job (`+`
+  in stat, topmost below the login shell) gives `command`, and `lsof` gives
+  `cwd`.
+- Restore with the Python API: create the window → split each node's first
+  pane (n−1) times along the node's axis, then recurse. Then apply per-pane
+  fonts, set the window frame, enter full screen (2 s settle), set
+  `preferred_size` per pane, call `async_update_layout`, and send text.
+  Without the API: AppleScript, same tree, default sizes.
+- Leaf text: a wakeable session gets its full `cd … && claude --resume …`
+  command. A non-session pane gets `cd <cwd>` plus `command` typed without a
+  newline. A session that is already running or not wakeable gets only
+  `cd`. Wakeable sessions absent from the layout open in the v1.0 grid
+  window.
+- Verified live: capture → restore → re-capture of a 14-pane full-screen
+  window reproduced the tree and every pane size, apart from a ±1 column
+  difference on one column.
+
+### 10.4 Background sessions
+`kind: bg` sessions restart with `cd <cwd> && [CLAUDE_CONFIG_DIR=…] claude
+--bg --resume <id> [flags]` (same id; verified). Each runs under a 120 s
+timeout, with output logged to `wake-bg.log`. `--no-bg` skips them. The
+target directory must be trusted by Claude Code.
+
+### 10.5 Reboot safety
+`write_snapshot` copies an existing `snapshot.json` whose `boot_id` differs
+from the current boot to `prev-boot.json` before replacing it. By default,
+`select_snapshot` returns `prev-boot.json` only when all of these hold: its
+boot differs from the current one, it is non-empty, it is not the snapshot
+recorded in `woken.json`, and `snapshot.json` is from the current boot.
+Otherwise it returns `snapshot.json`. `mark_woken` runs after every
+non-dry, non-`--live` wake.
+
+### 10.6 claude-as compatibility
+`resume_cmd` picks the account for each session in this order:
+1. `--profile <name>` → `claude-as <name>`.
+2. A config dir matching `$HOME/.claude-<name>` that contains the
+   `.claude-as` marker, with claude-as on PATH → `claude-as <name>`.
+   claude-as's launcher also adds a PermissionRequest hook via inline
+   `--settings` when `projects/`/`plans/` are shared, exports
+   `CLAUDE_AS_PROFILE`, and owns default-profile handling.
+3. Any other non-`~/.claude` dir → `CLAUDE_CONFIG_DIR=<dir> claude`.
+
+Inline-JSON `--settings` is never captured: it is the claude-as hook (or a
+daemon injection), and claude-as re-adds it. `CLAUDE_HIBERNATE_NO_CLAUDE_AS=1`
+disables rule 2.

@@ -18,12 +18,16 @@ machine shutdown kills every session. This skill is OS hibernation for those
 sessions: write state to disk before power-off, restore it at boot. Two core
 modes, decoupled by a snapshot file so waking survives a full power-off:
 
-- **`hibernate`** — capture running sessions (cwd, session id, branch, launch
-  flags, summary) to the snapshot file. `--dry-run` previews the table.
-- **`wake`** — reopen + resume every session in the snapshot file, each in its
-  original directory with its original flags, via the best available terminal
-  (tmux/iTerm2/Terminal.app/kitty/WezTerm/Alacritty/GNOME Terminal/Konsole,
-  or printed commands).
+- **`hibernate`**: capture running sessions (cwd, session id, branch, launch
+  flags, config dir, interactive vs background, summary) to the snapshot
+  file. With `--all` it also captures the iTerm2 window/tab/split-pane
+  layout. `--dry-run` previews the table.
+- **`wake`**: reopen and resume every session in the snapshot file, each in
+  its original directory with its original flags and config dir. In iTerm2,
+  each session goes back into its original pane of the rebuilt layout.
+  Otherwise the best available terminal is used (tmux, Terminal.app, kitty,
+  WezTerm, Alacritty, GNOME Terminal, Konsole, or printed commands).
+  Background sessions restart with `claude --bg --resume`.
 
 The CLI is `scripts/claude-hibernate.sh` in this directory (installed systems
 have it on PATH as `claude-hibernate`).
@@ -34,7 +38,9 @@ have it on PATH as `claude-hibernate`).
    the current repo's worktrees). Confirm the reported count looks right —
    `hibernate --all --dry-run` first if unsure.
 2. **After reboot:** run `list` to see the snapshot, `wake --dry-run` to
-   eyeball the exact resume commands, then `wake`.
+   eyeball the exact resume commands, then `wake`. After an *unplanned*
+   reboot, `wake` automatically uses the last snapshot from before it
+   (`prev-boot.json`), even if an auto-snapshot already ran since.
 3. If anything looks off at any point: `doctor` pinpoints what's broken
    (detection, transcript layout, launcher, state dir) as ok/warn/FAIL lines.
 
@@ -43,7 +49,10 @@ have it on PATH as `claude-hibernate`).
 ```bash
 claude-hibernate hibernate [--all|--repo|--here] [--dry-run] [--quiet]
 claude-hibernate wake [--dry-run] [--fork] [--live] [--launcher <name>]
-claude-hibernate list [--live]
+                      [--no-layout] [--no-bg] [--from current|prev-boot|PATH]
+                      [--profile <claude-as profile>]
+claude-hibernate list [--live] [--from ...]
+claude-hibernate iterm setup|status
 claude-hibernate doctor
 claude-hibernate hooks install|uninstall|status
 claude-hibernate auto enable [--interval <min>] | disable | status
@@ -69,12 +78,17 @@ Key semantics:
 
 ## How detection works (when explaining to the user)
 
-Four process-classification rules (claude-named comm; version-named binary
-with claude in its path; version-named process whose cwd maps to a
-`~/.claude/projects/` dir; claude-leading args) — `pgrep -x claude` alone
-misses native and Linux installs. Session ids resolve by precedence: hook
-records > `--resume <uuid>` in args > newest-transcript heuristic. The `SRC`
-column shows which method resolved each session.
+Primary source: Claude Code's own session registry,
+`<config>/sessions/<pid>.json`, read from `~/.claude` and every sibling
+profile dir (`~/.claude-<name>`). It gives the exact current session id,
+cwd, and kind (`interactive` or `bg`). `SRC` = `registry`.
+
+Fallback for older Claude Code: four process-classification rules
+(claude-named comm; version-named binary with claude in its path;
+version-named process whose cwd maps to a `~/.claude/projects/` dir;
+claude-leading args). Ids then come from hook records, then
+`--session-id`/`--resume <uuid>` in args (ignored with `--fork-session`),
+then the newest-transcript heuristic.
 
 ## Caveats
 
