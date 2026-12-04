@@ -233,7 +233,7 @@ UUID4="44444444-4444-4444-4444-444444444444"
 
 @test "T11: whitelisted flags are captured; junk flags are not" {
   local cwd="$TESTTMP/projF"; mkdir -p "$cwd"
-  add_proc 3999911 "claude" "claude --model opus --output-format json --dangerously-skip-permissions -p hello" "$cwd"
+  add_proc 3999911 "claude" "claude --model opus --output-format json --dangerously-skip-permissions --verbose" "$cwd"
   make_transcript "$cwd" "$UUID1" 10
   run "$CH_SCRIPT" hibernate --all --dry-run
   [ "$status" -eq 0 ]
@@ -261,7 +261,7 @@ UUID4="44444444-4444-4444-4444-444444444444"
 
 # --- Snapshot lifecycle (T14, T15, T17, T27) ----------------------------------------
 
-@test "T14: hibernate writes schema-2 snapshot + history, prunes to HISTORY_KEEP" {
+@test "T14: hibernate writes schema-3 snapshot + history, prunes to HISTORY_KEEP" {
   local cwd="$TESTTMP/projW"; mkdir -p "$cwd"
   add_proc 3999914 "claude" "claude --dangerously-skip-permissions" "$cwd"
   make_transcript "$cwd" "$UUID1" 10 "WriteMe"
@@ -272,7 +272,8 @@ UUID4="44444444-4444-4444-4444-444444444444"
   run python3 -c "
 import json
 d = json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json'))
-assert d['schema'] == 2, d
+assert d['schema'] == 3, d
+assert d['boot_id'] == 'boot-test-1', d
 assert d['count'] == 1, d
 s = d['sessions'][0]
 assert s['session_id'] == '$UUID1', s
@@ -339,7 +340,7 @@ print('SNAPSHOT-OK')
     "$(session_json "$cwd" "$UUID1" "--dangerously-skip-permissions")"
   run "$CH_SCRIPT" wake --dry-run
   [ "$status" -eq 0 ]
-  [[ "$output" == *"with\\ space"* ]]
+  [[ "$output" == *"'$TESTTMP/with space'"* ]]
   [[ "$output" == *"claude --resume $UUID1 --dangerously-skip-permissions"* ]]
 }
 
@@ -427,8 +428,8 @@ print('SNAPSHOT-OK')
   [ "$(printf '%s\n' "$output" | grep -c 'split horizontally')" -eq 1 ]
   [ "$(printf '%s\n' "$output" | grep -c 'split vertically')" -eq 1 ]
   [ "$(printf '%s\n' "$output" | grep -c 'write text')" -eq 3 ]
-  # cwd double quotes: %q shell-escapes to \" then osa_escape doubles to \\\"
-  [[ "$output" == *'\\\"q\\\"'* ]]
+  # cwd double quotes: single-quoted for the shell, then AppleScript-escaped
+  [[ "$output" == *"i3 \\\"q\\\"'"* ]]
 }
 
 @test "T23: launcher resolution — env var honored; explicit unavailable launcher fails" {
@@ -589,4 +590,295 @@ print('UNINSTALL-OK')
   [ "$status" -eq 0 ]
   [ -z "$output" ]
   [ -f "$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json" ]
+}
+
+# --- v1.1: session registry, profiles, background sessions ---------------------
+
+@test "R1: registry record gives the exact id (beats args + transcript heuristics)" {
+  local cwd="$TESTTMP/projReg"; mkdir -p "$cwd"
+  start_real_proc "$cwd"; local pid=$REAL_PROC_PID
+  add_proc "$pid" "claude" "claude --resume $UUID1 --fork-session --chrome" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10
+  make_transcript "$cwd" "$UUID2" 20
+  add_registry "$CLAUDE_CONFIG_DIR" "$pid" "$UUID3" "$cwd" interactive cli "Reg Name"
+  run "$CH_SCRIPT" list --live --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$UUID3"*"registry"*"--chrome"*"Reg Name"* ]]
+  [[ "$output" != *"$UUID1"* ]]
+}
+
+@test "R2: sibling profile dir + background session → CLAUDE_CONFIG_DIR + --bg on wake; --no-bg skips" {
+  local cwd="$TESTTMP/projBg" cfg2="$CLAUDE_CONFIG_DIR-work"; mkdir -p "$cwd" "$cfg2/projects"
+  start_real_proc "$cwd"; local pid=$REAL_PROC_PID
+  add_registry "$cfg2" "$pid" "$UUID2" "$cwd" bg cli "bg job"
+  run "$CH_SCRIPT" hibernate --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Hibernated 1 session(s) (1 background)"* ]]
+  run python3 -c "
+import json
+s = json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json'))['sessions'][0]
+assert s['kind'] == 'bg' and s['config_dir'] == '$cfg2', s
+print('BG-OK')"
+  [[ "$output" == *"BG-OK"* ]]
+  run "$CH_SCRIPT" wake --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CLAUDE_CONFIG_DIR=$cfg2 claude --bg --resume $UUID2"* ]]
+  run "$CH_SCRIPT" wake --dry-run --no-bg
+  [[ "$output" != *"--bg --resume"* ]]
+  [[ "$output" == *"Skipping 1 background session(s)"* ]]
+}
+
+@test "R3: dead/recycled registry records are ignored; SDK (-p) children are excluded everywhere" {
+  local cwd="$TESTTMP/projSdk"; mkdir -p "$cwd"
+  start_real_proc "$cwd"; local pid=$REAL_PROC_PID
+  add_proc "$pid" "claude" "claude -p do-the-thing" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10
+  add_registry "$CLAUDE_CONFIG_DIR" "$pid" "$UUID1" "$cwd" interactive sdk-cli
+  add_registry "$CLAUDE_CONFIG_DIR" 3999990 "$UUID2" "$cwd" interactive cli   # dead pid
+  run "$CH_SCRIPT" list --live --all
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"$UUID1"* ]]
+  [[ "$output" != *"$UUID2"* ]]
+}
+
+@test "R4: heuristic ids — --fork-session ignores the parent --resume id; --session-id wins" {
+  local cwd="$TESTTMP/projFork" cwd2="$TESTTMP/projSid"; mkdir -p "$cwd" "$cwd2"
+  add_proc 3999930 "claude" "claude --resume $UUID2 --fork-session" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10     # the fork's own (newest) transcript
+  make_transcript "$cwd" "$UUID2" 500
+  add_proc 3999931 "claude" "claude --session-id $UUID3" "$cwd2"
+  make_transcript "$cwd2" "$UUID3" 500
+  make_transcript "$cwd2" "$UUID4" 10
+  run "$CH_SCRIPT" list --live --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"3999930"*"$UUID1"* ]]
+  [[ "$output" == *"3999931"*"$UUID3"* ]]
+}
+
+@test "R5: non-ASCII cwd (e.g. Rh-e-macron-ma) maps to Claude's mangled project dir" {
+  local cwd="$TESTTMP/Rhēma"; mkdir -p "$cwd"
+  add_proc 3999932 "claude" "claude" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10 "Unicode OK"
+  [ -d "$CLAUDE_CONFIG_DIR/projects/$(mangle "$cwd")" ]
+  [[ "$(mangle "$cwd")" == *"-Rh-ma" ]]
+  run "$CH_SCRIPT" list --live --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$UUID1"*"Unicode OK"* ]]
+}
+
+@test "R6: Claude-in-Chrome native host is infrastructure, not a session" {
+  local cwd="$TESTTMP/projCh"; mkdir -p "$cwd"
+  add_proc 3999933 "/opt/homebrew/Caskroom/claude-code/2.1.330/claude" "/opt/homebrew/Caskroom/claude-code/2.1.330/claude --chrome-native-host" "$cwd"
+  make_transcript "$cwd" "$UUID1" 10
+  run "$CH_SCRIPT" list --live --all
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"$UUID1"* ]]
+}
+
+@test "Q1: resume commands quote non-ASCII and spaced paths as valid UTF-8" {
+  local cwd="$TESTTMP/Rhēma dir"; mkdir -p "$cwd"
+  write_snapshot_fixture "$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json" \
+    "$(session_json "$cwd" "$UUID1" "--model claude-opus-5-5[1m]")"
+  run "$CH_SCRIPT" wake --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"cd '$cwd' && claude --resume $UUID1 --model 'claude-opus-5-5[1m]'"* ]]
+  printf '%s' "$output" | python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")'
+}
+
+# --- v1.1: layouts ---------------------------------------------------------------
+
+# A captured iTerm2 tree: two columns; left = a Claude session (tty ttys101),
+# right = a shell running `python3 watch.py` (tty ttys102).
+layout_fixture() {
+  cat > "$TESTTMP/rawlayout.json" <<'JSON'
+{"windows": [{"frame": [0, 0, 1920, 1080], "fullscreen": true, "current_tab": 0, "tabs": [{"root":
+  {"split": "vertical", "children": [
+    {"guid": "G1", "cols": 100, "rows": 50, "tty": "/dev/ttys101", "profile": "Default", "font": "Monaco 7"},
+    {"guid": "G2", "cols": 90, "rows": 50, "tty": "/dev/ttys102", "profile": "Default", "font": "Monaco 7"}]}}]}]}
+JSON
+  export CLAUDE_HIBERNATE_ITERM_CAPTURE_FIXTURE="$TESTTMP/rawlayout.json"
+  export CLAUDE_HIBERNATE_NO_LAYOUT=0
+}
+
+@test "L1: hibernate --all records the split tree; panes map to sessions by tty, others keep cwd + command" {
+  local cwd="$TESTTMP/projLay" other="$TESTTMP/other dir"; mkdir -p "$cwd" "$other"
+  start_real_proc "$cwd"; local pid=$REAL_PROC_PID
+  add_registry "$CLAUDE_CONFIG_DIR" "$pid" "$UUID1" "$cwd"
+  printf '%s\tttys101\n' "$pid" > "$FAKE_TTY_TABLE"
+  printf '700 1 ttys102 Ss -zsh\n701 700 ttys102 S+ python3 watch.py --fast\n' > "$FAKE_PSTTY_TABLE"
+  printf '701\t%s\n700\t%s\n' "$other" "$other" >> "$FAKE_CWD_TABLE"
+  layout_fixture
+  run "$CH_SCRIPT" hibernate --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"layout: iTerm2 window 1 (full screen) tab 1: 2 columns [1|1], 2 pane(s) (1 claude, 1 other)"* ]]
+  run python3 -c "
+import json
+lay = json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json'))['layouts']['iterm2']
+root = lay['windows'][0]['tabs'][0]['root']
+a, b = root['children']
+assert root['split'] == 'vertical', root
+assert a['session_id'] == '$UUID1' and a['tty'] == 'ttys101' and a['font'] == 'Monaco 7', a
+assert 'session_id' not in b and b['command'] == 'python3 watch.py --fast' and b['cwd'] == '$other', b
+assert 'guid' not in a, a
+print('LAYOUT-OK')"
+  [[ "$output" == *"LAYOUT-OK"* ]]
+  run "$CH_SCRIPT" list
+  [[ "$output" == *"layout: iTerm2 window 1"* ]]
+}
+
+@test "L2: layouts are only captured for --all, and never with --no-layout" {
+  local cwd="$TESTTMP/projLay2"; mkdir -p "$cwd"
+  start_real_proc "$cwd"; local pid=$REAL_PROC_PID
+  add_registry "$CLAUDE_CONFIG_DIR" "$pid" "$UUID1" "$cwd"
+  layout_fixture
+  cd "$cwd"
+  run "$CH_SCRIPT" hibernate --here
+  [ "$status" -eq 0 ]
+  run python3 -c "import json; assert 'layouts' not in json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json')); print('NOLAYOUT-OK')"
+  [[ "$output" == *"NOLAYOUT-OK"* ]]
+  run "$CH_SCRIPT" hibernate --all --no-layout
+  run python3 -c "import json; assert 'layouts' not in json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json')); print('NOLAYOUT-OK')"
+  [[ "$output" == *"NOLAYOUT-OK"* ]]
+}
+
+# snapshot_with_layout <file> <sid1> <cwd1> <sid2> <cwd2> <sid3> <cwd3> <shellcwd>
+#   layout: V[ s1 , H[ shell(make watch) , s2 ] ]; s3 has no pane.
+snapshot_with_layout() {
+  mkdir -p "$(dirname "$1")"
+  python3 - "$@" <<'PY'
+import json, sys
+f, s1, c1, s2, c2, s3, c3, sh = sys.argv[1:9]
+sess = [{"session_id": s, "cwd": c, "flags": [], "kind": "interactive", "source": "registry"}
+        for s, c in ((s1, c1), (s2, c2), (s3, c3))]
+root = {"split": "vertical", "children": [
+    {"cols": 100, "rows": 50, "session_id": s1, "cwd": c1, "tty": "ttys1"},
+    {"split": "horizontal", "children": [
+        {"cols": 90, "rows": 25, "cwd": sh, "command": "make watch", "tty": "ttys2"},
+        {"cols": 90, "rows": 24, "session_id": s2, "cwd": c2, "tty": "ttys3"}]}]}
+doc = {"schema": 3, "snapshot_at": "2026-12-04T00:00:00-05:00", "boot_id": "boot-test-1",
+       "scope": "all", "trigger": "auto", "count": 3, "sessions": sess,
+       "layouts": {"iterm2": {"windows": [{"frame": [0, 0, 1000, 800], "fullscreen": False,
+                                           "tabs": [{"root": root}]}]}}}
+json.dump(doc, open(f, "w"))
+PY
+}
+
+@test "L3: wake rebuilds the captured tree (AppleScript fallback): sessions in their panes, commands typed not run, extras in a grid" {
+  if [ "$(uname -s)" != "Darwin" ] || [ ! -d "/Applications/iTerm.app" ]; then
+    skip "iTerm2 not installed"
+  fi
+  local c1="$TESTTMP/w1" c2="$TESTTMP/w2" c3="$TESTTMP/w3" sh="$TESTTMP/sh"; mkdir -p "$c1" "$c2" "$c3" "$sh"
+  snapshot_with_layout "$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json" "$UUID1" "$c1" "$UUID2" "$c2" "$UUID3" "$c3" "$sh"
+  export CLAUDE_HIBERNATE_OSA_CMD=cat
+  run "$CH_SCRIPT" wake --fork --launcher iterm2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Restoring the captured iTerm2 layout"* ]]
+  [[ "$output" == *"tell s1 to set s2 to (split vertically with default profile)"* ]]
+  [[ "$output" == *"tell s2 to set s3 to (split horizontally with default profile)"* ]]
+  [[ "$output" == *"tell s1 to write text \"cd $c1 && claude --resume $UUID1 --fork-session\""* ]]
+  [[ "$output" == *"tell s2 to write text \"cd $sh\""* ]]
+  [[ "$output" == *"tell s2 to write text \"make watch\" newline no"* ]]
+  [[ "$output" == *"tell s3 to write text \"cd $c2 && claude --resume $UUID2 --fork-session\""* ]]
+  [[ "$output" == *"1 session(s) had no pane in the captured layout"* ]]
+  [[ "$output" == *"claude --resume $UUID3"* ]]
+  [ -f "$CLAUDE_HIBERNATE_STATE_DIR/woken.json" ]
+}
+
+@test "L4: wake --dry-run reports the layout; --no-layout falls back to the grid" {
+  if [ "$(uname -s)" != "Darwin" ] || [ ! -d "/Applications/iTerm.app" ]; then
+    skip "iTerm2 not installed"
+  fi
+  local c1="$TESTTMP/d1" c2="$TESTTMP/d2" c3="$TESTTMP/d3" sh="$TESTTMP/dsh"; mkdir -p "$c1" "$c2" "$c3" "$sh"
+  snapshot_with_layout "$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json" "$UUID1" "$c1" "$UUID2" "$c2" "$UUID3" "$c3" "$sh"
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"# layout: iTerm2 window 1 tab 1: nested splits, 3 pane(s) (2 claude, 1 other)"* ]]
+  export CLAUDE_HIBERNATE_OSA_CMD=cat
+  run "$CH_SCRIPT" wake --fork --launcher iterm2 --no-layout
+  [[ "$output" == *"2-column pane grid"* ]]
+  [[ "$output" != *"make watch"* ]]
+}
+
+# --- v1.1: reboot safety -------------------------------------------------------------
+
+@test "B1: a snapshot from an earlier boot is preserved as prev-boot.json and preferred by wake until woken" {
+  local old="$TESTTMP/oldproj" new="$TESTTMP/newproj"; mkdir -p "$old" "$new"
+  mkdir -p "$CLAUDE_HIBERNATE_STATE_DIR"
+  python3 -c "
+import json
+json.dump({'schema': 3, 'snapshot_at': '2026-12-01T00:00:00-05:00', 'boot_id': 'boot-OLD', 'scope': 'all',
+           'trigger': 'auto', 'count': 1, 'sessions': [{'session_id': '$UUID1', 'cwd': '$old', 'flags': []}]},
+          open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json', 'w'))"
+  # After the "reboot" (boot-test-1), an auto-snapshot sees only a new session.
+  start_real_proc "$new"; local pid=$REAL_PROC_PID
+  add_registry "$CLAUDE_CONFIG_DIR" "$pid" "$UUID2" "$new"
+  CLAUDE_HIBERNATE_TRIGGER=auto run "$CH_SCRIPT" hibernate --all --quiet
+  [ "$status" -eq 0 ]
+  [ -f "$CLAUDE_HIBERNATE_STATE_DIR/prev-boot.json" ]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"snapshot from before the last reboot"* ]]
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+  [[ "$output" != *"$UUID2"* ]]
+  run "$CH_SCRIPT" wake --dry-run --from current
+  [[ "$output" == *"claude --resume $UUID2"* ]]
+  # Waking the prev-boot snapshot marks it; afterwards wake uses the current one.
+  CLAUDE_HIBERNATE_LAUNCHER=print run "$CH_SCRIPT" wake
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" != *"before the last reboot"* ]]
+  [[ "$output" == *"claude --resume $UUID2"* ]]
+  # A second write in the same boot does not touch prev-boot.json.
+  "$CH_SCRIPT" hibernate --all --quiet
+  run python3 -c "import json; print(json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/prev-boot.json'))['boot_id'])"
+  [ "$output" = "boot-OLD" ]
+}
+
+@test "L5: a failed layout capture keeps the previous layout (same boot), marked stale" {
+  local cwd="$TESTTMP/projCarry"; mkdir -p "$cwd"
+  start_real_proc "$cwd"; local pid=$REAL_PROC_PID
+  add_registry "$CLAUDE_CONFIG_DIR" "$pid" "$UUID1" "$cwd"
+  printf '%s\tttys101\n' "$pid" > "$FAKE_TTY_TABLE"
+  layout_fixture
+  "$CH_SCRIPT" hibernate --all --quiet
+  : > "$TESTTMP/rawlayout.json"            # next capture "fails"
+  "$CH_SCRIPT" hibernate --all --quiet
+  run python3 -c "
+import json
+lay = json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json'))['layouts']['iterm2']
+assert lay['stale'] is True and lay['windows'][0]['tabs'][0]['root']['children'][0]['session_id'] == '$UUID1', lay
+print('CARRY-OK')"
+  [[ "$output" == *"CARRY-OK"* ]]
+  # ...but never across a reboot.
+  CLAUDE_HIBERNATE_BOOT_ID=boot-test-2 "$CH_SCRIPT" hibernate --all --quiet
+  run python3 -c "import json; assert 'layouts' not in json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/snapshot.json')); print('NOCARRY-OK')"
+  [[ "$output" == *"NOCARRY-OK"* ]]
+}
+
+# --- v1.1: claude-as profiles ------------------------------------------------------
+
+@test "C1: sessions from a claude-as profile wake through claude-as; non-claude-as dirs use CLAUDE_CONFIG_DIR" {
+  export HOME="$TESTTMP/home"
+  export CLAUDE_CONFIG_DIR="$HOME/.claude"
+  mkdir -p "$CLAUDE_CONFIG_DIR/projects" "$HOME/.claude-work/sessions" "$HOME/.claude-plain/sessions"
+  echo "profile=work" > "$HOME/.claude-work/.claude-as"
+  local cwd="$TESTTMP/projAs"; mkdir -p "$cwd"
+  start_real_proc "$cwd"; local p1=$REAL_PROC_PID
+  start_real_proc "$cwd"; local p2=$REAL_PROC_PID
+  start_real_proc "$cwd"; local p3=$REAL_PROC_PID
+  add_registry "$HOME/.claude-work" "$p1" "$UUID1" "$cwd" bg
+  add_registry "$HOME/.claude-work" "$p2" "$UUID2" "$cwd" interactive
+  add_registry "$HOME/.claude-plain" "$p3" "$UUID3" "$cwd" interactive
+  run "$CH_SCRIPT" hibernate --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Hibernated 3 session(s) (1 background)"* ]]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"cd $cwd && claude-as work --bg --resume $UUID1"* ]]
+  [[ "$output" == *"cd $cwd && claude-as work --resume $UUID2"* ]]
+  [[ "$output" == *"cd $cwd && CLAUDE_CONFIG_DIR=$HOME/.claude-plain claude --resume $UUID3"* ]]
+  CLAUDE_HIBERNATE_NO_CLAUDE_AS=1 run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"CLAUDE_CONFIG_DIR=$HOME/.claude-work claude --bg --resume $UUID1"* ]]
+  # --profile moves every session onto one account
+  run "$CH_SCRIPT" wake --dry-run --profile other
+  [[ "$output" == *"claude-as other --bg --resume $UUID1"* ]]
+  [[ "$output" == *"claude-as other --resume $UUID2"* ]]
+  [[ "$output" == *"claude-as other --resume $UUID3"* ]]
 }

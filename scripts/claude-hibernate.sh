@@ -8,16 +8,21 @@
 # Compatible with macOS system bash 3.2. Requires python3.
 set -u
 
-CLAUDE_HIBERNATE_VERSION="1.0.0"
+CLAUDE_HIBERNATE_VERSION="1.1.0"
 
 # --- Paths & environment -----------------------------------------------------
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+[ "$CLAUDE_DIR" != "/" ] && CLAUDE_DIR="${CLAUDE_DIR%/}"
 PROJECTS_DIR="$CLAUDE_DIR/projects"
 STATE_DIR="${CLAUDE_HIBERNATE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-hibernate}"
 SNAPSHOT_FILE="${CLAUDE_HIBERNATE_FILE:-$STATE_DIR/snapshot.json}"
 LEGACY_SNAPSHOT_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-hibernate.json"
 HISTORY_DIR="$STATE_DIR/history"
 LIVE_DIR="$STATE_DIR/live"
+PREV_BOOT_FILE="$STATE_DIR/prev-boot.json"
+WOKEN_FILE="$STATE_DIR/woken.json"
+DATA_DIR="${CLAUDE_HIBERNATE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-hibernate}"
+ITERM_VENV="$DATA_DIR/venv"
 HISTORY_KEEP="${CLAUDE_HIBERNATE_HISTORY_KEEP:-10}"
 OSA_CMD="${CLAUDE_HIBERNATE_OSA_CMD:-/usr/bin/osascript}"
 LAUNCHD_DIR="${CLAUDE_HIBERNATE_LAUNCHD_DIR:-$HOME/Library/LaunchAgents}"
@@ -43,6 +48,8 @@ COMMANDS
               Claude Code SessionStart/SessionEnd hooks (opt-in)
   auto        enable | disable | status — periodic auto-snapshot
               (launchd on macOS; systemd timer or cron on Linux)
+  iterm       setup | status — install/check the iTerm2 Python API runtime
+              used to capture and restore exact pane layouts
   help        Show this help (also -h/--help)
   version     Print version (also --version)
 
@@ -58,6 +65,15 @@ OPTIONS
               already-running skip)
   --live      wake: source currently-RUNNING sessions instead of the snapshot
               (requires --dry-run or --fork)
+  --from <current|prev-boot|PATH>
+              wake/list: which snapshot to use (default: the newest snapshot
+              from before the last reboot that has not been woken yet, else
+              the current one)
+  --no-layout wake: ignore the captured terminal layout (plain grid instead)
+  --no-bg     wake: do not restart background (`claude --bg`) sessions
+  --profile <name>
+              wake: resume EVERY session under this claude-as profile
+              (default: each under the profile it was running under)
   --launcher <auto|tmux|iterm2|terminal|kitty|wezterm|alacritty|gnome-terminal|konsole|print>
               wake: force a terminal backend (default: auto-detect)
   --interval <minutes>    auto enable: snapshot period (default 10)
@@ -74,6 +90,14 @@ ENVIRONMENT
   CLAUDE_HIBERNATE_FILE          Override the snapshot file path
   CLAUDE_HIBERNATE_LAUNCHER      Default wake launcher
   CLAUDE_HIBERNATE_HISTORY_KEEP  Snapshot history generations (default 10)
+  CLAUDE_HIBERNATE_CONFIG_DIRS   Extra Claude config dirs to scan (':'-separated;
+                                 sibling profile dirs such as ~/.claude-work
+                                 are found automatically)
+  CLAUDE_HIBERNATE_ITERM_PYTHON  Python with the `iterm2` module (default: the
+                                 venv made by `claude-hibernate iterm setup`)
+  CLAUDE_HIBERNATE_NO_LAYOUT     Set to 1 to never capture terminal layouts
+  CLAUDE_HIBERNATE_CLAUDE_CMD    Command wake runs instead of `claude` (e.g. a
+                                 wrapper); default: claude
 
 EXAMPLES
   claude-hibernate hibernate --all         # before shutdown
@@ -99,17 +123,21 @@ DRY_RUN=0
 FORK=0
 LIVE=0
 LAUNCHER="${CLAUDE_HIBERNATE_LAUNCHER:-auto}"
+WAKE_FROM=""
+WAKE_PROFILE=""
+NO_LAYOUT=0
+NO_BG=0
 AUTO_INTERVAL=10
 AUTO_SCOPE="all"
 WANT_HELP=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    hibernate|wake|list|doctor|hooks|auto|help|version|_hook-session-start|_hook-session-end)
+    hibernate|wake|list|doctor|hooks|auto|iterm|help|version|_hook-session-start|_hook-session-end)
       if [ -z "$CMD" ]; then CMD="$1"; else usage_err "Unexpected argument: $1"; fi ;;
-    install|uninstall|enable|disable|status)
+    install|uninstall|enable|disable|status|setup)
       case "$CMD" in
-        hooks|auto) SUBCMD="$1" ;;
+        hooks|auto|iterm) SUBCMD="$1" ;;
         *) usage_err "Unexpected argument: $1" ;;
       esac ;;
     --all)     FILTER_MODE="all" ;;
@@ -119,6 +147,17 @@ while [ $# -gt 0 ]; do
     --fork)    FORK=1 ;;
     --live)    LIVE=1 ;;
     --quiet)   QUIET=1 ;;
+    --no-layout) NO_LAYOUT=1 ;;
+    --no-bg)   NO_BG=1 ;;
+    --profile)
+      shift
+      [ $# -gt 0 ] || usage_err "--profile requires a value"
+      case "$1" in -*|'') usage_err "--profile requires a claude-as profile name" ;; esac
+      WAKE_PROFILE="$1" ;;
+    --from)
+      shift
+      [ $# -gt 0 ] || usage_err "--from requires a value"
+      WAKE_FROM="$1" ;;
     --launcher)
       shift
       [ $# -gt 0 ] || usage_err "--launcher requires a value"
@@ -162,9 +201,126 @@ is_version_shaped() {
 is_uuid() { printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; }
 
 mangle_cwd() {
-  # Claude Code project-dir mangling: EACH non-alphanumeric character of the
-  # absolute path becomes '-' (per-character, not per-run).
-  printf '%s' "$1" | sed 's/[^a-zA-Z0-9]/-/g'
+  # Claude Code project-dir mangling: EACH character of the absolute path that
+  # is not an ASCII letter/digit becomes '-' (per UTF-16 code unit, so 'ē' is
+  # one '-', an emoji two). Python, not sed: sed's notion of a character
+  # depends on the locale, which left non-ASCII dirs (e.g. ~/Rhēma) unmatched.
+  python3 -c 'import sys
+print("".join(c if (c.isascii() and c.isalnum()) else "-" * (2 if ord(c) > 0xFFFF else 1) for c in sys.argv[1]))' "$1"
+}
+
+# config_dirs: every Claude Code config dir whose sessions should be captured,
+# one per line: $CLAUDE_CONFIG_DIR (or ~/.claude), its sibling profile dirs
+# (<dir>-<name>, e.g. ~/.claude-work — the layout claude-as and similar
+# multi-account wrappers use), and any extra CLAUDE_HIBERNATE_CONFIG_DIRS.
+config_dirs() {
+  local d
+  {
+    printf '%s\n' "$CLAUDE_DIR"
+    for d in "$CLAUDE_DIR"-*; do
+      [ -d "$d" ] || continue
+      { [ -d "$d/sessions" ] || [ -d "$d/projects" ]; } && printf '%s\n' "$d"
+    done
+    if [ -n "${CLAUDE_HIBERNATE_CONFIG_DIRS:-}" ]; then
+      printf '%s\n' "$CLAUDE_HIBERNATE_CONFIG_DIRS" | tr ':' '\n'
+    fi
+  } | awk 'NF && !seen[$0]++'
+}
+
+# boot_id: identifies the current boot, so snapshots taken before a reboot can
+# be told apart from ones taken after it.
+boot_id() {
+  if [ -n "${CLAUDE_HIBERNATE_BOOT_ID:-}" ]; then
+    printf '%s\n' "$CLAUDE_HIBERNATE_BOOT_ID"
+  elif [ -r /proc/sys/kernel/random/boot_id ]; then
+    cat /proc/sys/kernel/random/boot_id
+  else
+    # "{ sec = 1795442028, usec = 447610 } Mon Nov 23 …" -> 1795442028
+    sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ *sec = \([0-9]*\),.*/\1/p'
+  fi
+}
+
+# registry_scan: Claude Code (2.1.x+) keeps a registry of its running
+# sessions, <config>/sessions/<pid>.json, holding the pid, the session's
+# CURRENT id (it follows /clear, /resume and --fork-session), cwd, kind
+# ("interactive", or "bg" for `claude --bg` / agent-view sessions) and name.
+# That makes it the exact source of truth; the process heuristics below are
+# only a fallback for older Claude Code versions. Emits
+#   pid|cwd|sid|kind|config_dir|tty|name
+# per live session, and "pid||||||" for registered pids that must NOT be
+# captured (headless SDK / `-p` children), so the heuristics skip them too.
+registry_scan() {
+  CFG_LIST="$(config_dirs)" python3 - <<'PY'
+import calendar, glob, json, os, re, subprocess, time
+
+UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def ps_map(field):
+    try:
+        out = subprocess.run(["ps", "-ax", "-o", "pid=," + field + "="],
+                             capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return {}
+    m = {}
+    for line in out.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        if pid.isdigit():
+            m[int(pid)] = rest.strip()
+    return m
+
+def same_start(ps_lstart, proc_start):
+    # ps prints local time; Claude records procStart in UTC. Accept either
+    # reading (2s slack); reject only a clear mismatch (= a recycled pid).
+    fmt = "%a %b %d %H:%M:%S %Y"
+    try:
+        a = time.strptime(" ".join(ps_lstart.split()), fmt)
+        b = time.strptime(" ".join(proc_start.split()), fmt)
+    except Exception:
+        return True
+    local_a = time.mktime(a)
+    return (abs(local_a - calendar.timegm(b)) <= 2
+            or abs(local_a - time.mktime(b)) <= 2)
+
+lstart = ps_map("lstart")
+ttys = ps_map("tty")
+seen = set()
+for cfg in os.environ.get("CFG_LIST", "").splitlines():
+    cfg = cfg.strip()
+    if not cfg:
+        continue
+    for f in sorted(glob.glob(os.path.join(cfg, "sessions", "*.json"))):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+            pid = int(d.get("pid") or os.path.basename(f)[:-5])
+        except Exception:
+            continue
+        if pid in seen:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass
+        except Exception:
+            continue
+        if pid in lstart and d.get("procStart") and not same_start(lstart[pid], d["procStart"]):
+            continue                       # stale record: the pid was reused
+        seen.add(pid)
+        kind = d.get("kind") or "interactive"
+        sid = d.get("sessionId") or ""
+        cwd = d.get("cwd") or ""
+        if (str(d.get("entrypoint") or "").startswith("sdk") or kind not in ("interactive", "bg")
+                or not UUID.match(sid) or not cwd or "|" in cwd):
+            print("%d||||||" % pid)
+            continue
+        tty = ttys.get(pid, "")
+        if not tty.startswith(("tty", "pts")):
+            tty = ""
+        name = " ".join(str(d.get("name") or "").split()).replace("|", "/")
+        print("%d|%s|%s|%s|%s|%s|%s" % (pid, cwd, sid, kind, cfg, tty, name))
+PY
 }
 
 # --- Snapshot path resolution (with legacy v0 fallback for reads) ------------
@@ -229,6 +385,7 @@ pid_args() { ps -p "$1" -ww -o args= 2>/dev/null; }
 #   - "claude daemon run …"   the (transient or persistent) session daemon
 #   - "… --bg-pty-host …"     pty-host helpers it forks
 #   - "… --bg-spare …"        spare/claim helpers
+#   - "… --chrome-native-host" the Claude-in-Chrome native messaging host
 # These are spawned by claude itself, carry no user session of their own, and —
 # because the daemon runs from an arbitrary cwd — get misattributed by the
 # newest-transcript heuristic to whatever session id is freshest there. They
@@ -241,7 +398,7 @@ is_infra_args() {
   tok2=${rest%% *}      # second token == subcommand, if any
   [ "$tok2" = "daemon" ] && return 0
   case " $1 " in
-    *" --bg-pty-host "*|*" --bg-spare "*) return 0 ;;
+    *" --bg-pty-host "*|*" --bg-spare "*|*" --chrome-native-host "*) return 0 ;;
   esac
   return 1
 }
@@ -358,9 +515,16 @@ capture_flags() {
   while [ $# -gt 0 ]; do
     tok="$1"
     case "$tok" in
-      --dangerously-skip-permissions)
+      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--chrome|--no-chrome|--strict-mcp-config)
         out="$out $tok" ;;
-      --model|--permission-mode|--settings|--add-dir)
+      --settings)
+        # A settings FILE replays; inline JSON is what the bg daemon injects
+        # for its own permission plumbing (it re-injects it on resume).
+        if [ $# -ge 2 ]; then
+          case "$2" in '{'*) ;; *) out="$out $tok $2" ;; esac
+          shift
+        fi ;;
+      --model|--permission-mode|--add-dir|--effort|--agent|--mcp-config)
         if [ $# -ge 2 ]; then out="$out $tok $2"; shift; fi ;;
     esac
     shift
@@ -370,13 +534,34 @@ capture_flags() {
 }
 
 args_resume_sid() {
-  # Extract <uuid> from "... --resume <uuid> ..." if present.
-  local prev="" tok
+  # The session id a process runs under, when its args pin it: an explicit
+  # --session-id <uuid>, else --resume <uuid> — but NOT with --fork-session,
+  # which resumes into a NEW id (the --resume value is only the parent).
+  local prev="" tok resume="" explicit="" fork=0
   for tok in "$@"; do
-    if [ "$prev" = "--resume" ] && is_uuid "$tok"; then printf '%s\n' "$tok"; return 0; fi
+    if [ "$prev" = "--session-id" ] && is_uuid "$tok"; then explicit="$tok"; fi
+    if [ "$prev" = "--resume" ] && is_uuid "$tok"; then resume="$tok"; fi
+    [ "$tok" = "--fork-session" ] && fork=1
     prev="$tok"
   done
+  if [ -n "$explicit" ]; then printf '%s\n' "$explicit"; return 0; fi
+  if [ -n "$resume" ] && [ "$fork" = "0" ]; then printf '%s\n' "$resume"; return 0; fi
   return 1
+}
+
+# is_print_args: headless one-shot runs (`claude -p …` / `--print`) are not
+# interactive sessions and must not be woken as if they were.
+is_print_args() {
+  case " $1 " in
+    *" -p "*|*" --print "*) return 0 ;;
+  esac
+  return 1
+}
+
+pid_tty() {
+  local t
+  t=$(ps -p "$1" -o tty= 2>/dev/null | tr -d '[:space:]')
+  case "$t" in tty*|pts*) printf '%s' "$t" ;; esac
 }
 
 # --- Hook live records -------------------------------------------------------
@@ -420,19 +605,42 @@ live_record_count() {
 
 # --- collect_running ---------------------------------------------------------
 # Emits one record per running session:
-#   pid|cwd|session_id|branch|source|flags|summary
-# (summary is last and sanitized; a cwd containing '|' is unsupported — as v0.)
+#   pid|cwd|session_id|branch|source|flags|kind|config_dir|tty|summary
+# source: registry (exact: Claude Code's own session registry) | hook |
+#         heuristic. kind: interactive | bg. config_dir is empty when
+# unknown (heuristic records: the default config dir). summary is last and
+# sanitized; a cwd containing '|' is unsupported.
 collect_running() {
   build_prefixes
   prune_live_records
-  local ancestors raw cand pid needs_corr cwd args flags sid source mangled
+  local ancestors raw cand reg reg_pids pid needs_corr cwd args flags sid source mangled kind cfg tty name
   ancestors=$(ancestor_pids)
   raw=$(mktemp "${TMPDIR:-/tmp}/ch_raw.XXXXXX")
   cand=$(mktemp "${TMPDIR:-/tmp}/ch_cand.XXXXXX")
-  list_candidates > "$cand"
+  reg=$(mktemp "${TMPDIR:-/tmp}/ch_reg.XXXXXX")
+  registry_scan > "$reg" 2>/dev/null
+  reg_pids=" $(cut -d'|' -f1 "$reg" | tr '\n' ' ') "
 
+  # 1. Registry sessions: exact ids, interactive and background alike.
+  while IFS='|' read -r pid cwd sid kind cfg tty name; do
+    [ -z "$sid" ] && continue
+    # No self-exclusion here: the registry is exact, and "hibernate" run from
+    # inside a Claude session must capture that session too.
+    cwd_allowed "$cwd" || continue
+    args=$(pid_args "$pid")
+    set -f
+    # shellcheck disable=SC2086
+    flags=$(capture_flags $args)
+    set +f
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$pid" "registry" "$kind" "$cfg" "$tty" "$name" "$flags" "$sid" "$cwd" >> "$raw"
+  done < "$reg"
+
+  # 2. Process heuristics for anything the registry doesn't know about
+  #    (Claude Code versions without a session registry).
+  list_candidates > "$cand"
   while IFS="$(printf '\t')" read -r pid needs_corr; do
     [ -z "$pid" ] && continue
+    case "$reg_pids" in *" $pid "*) continue ;; esac          # registry knows it
     case " $ancestors " in *" $pid "*) continue ;; esac       # self-exclusion
     pid_is_infra "$pid" && continue                           # daemon/bg-host/subagent
     cwd=$(pid_cwd "$pid")
@@ -445,6 +653,7 @@ collect_running() {
       [ -d "$PROJECTS_DIR/$mangled" ] || continue
     fi
     args=$(pid_args "$pid")
+    is_print_args "$args" && continue                          # headless -p run
     # Intentional word-splitting of args; set -f guards against glob expansion.
     set -f
     # shellcheck disable=SC2086
@@ -458,7 +667,8 @@ collect_running() {
       sid=$(args_resume_sid $args) || sid=""
     fi
     set +f
-    printf '%s|%s|%s|%s|%s\n' "$pid" "$source" "$flags" "$sid" "$cwd" >> "$raw"
+    tty=$(pid_tty "$pid")
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$pid" "$source" "interactive" "" "$tty" "" "$flags" "$sid" "$cwd" >> "$raw"
   done < "$cand"
 
   # Assign transcripts to unresolved pids + extract summaries (python: needs
@@ -468,13 +678,30 @@ collect_running() {
   python3 - "$PROJECTS_DIR" "$raw" <<'PY' > "$resolved"
 import json, os, sys
 
-projects_dir = sys.argv[1]
+default_projects = sys.argv[1]
 
 def mangle(p):
-    return "".join(c if c.isalnum() else "-" for c in p)
+    # Claude Code: every char that is not an ASCII letter/digit -> '-', per
+    # UTF-16 code unit.
+    return "".join(c if (c.isascii() and c.isalnum()) else "-" * (2 if ord(c) > 0xFFFF else 1)
+                   for c in p)
 
-def transcripts_for(cwd):
+def project_dir(projects_dir, cwd):
     d = os.path.join(projects_dir, mangle(cwd))
+    if os.path.isdir(d) or len(mangle(cwd)) <= 200:
+        return d
+    # Very long paths are truncated (+ a hash suffix) by Claude Code.
+    prefix = mangle(cwd)[:200]
+    try:
+        for name in os.listdir(projects_dir):
+            if name.startswith(prefix):
+                return os.path.join(projects_dir, name)
+    except OSError:
+        pass
+    return d
+
+def transcripts_for(projects_dir, cwd):
+    d = project_dir(projects_dir, cwd)
     files = []
     for pattern_dir in (d, os.path.join(d, "sessions")):
         try:
@@ -491,8 +718,8 @@ def transcripts_for(cwd):
     files.sort(key=mtime, reverse=True)
     return files
 
-def transcript_path_for_sid(cwd, sid):
-    d = os.path.join(projects_dir, mangle(cwd))
+def transcript_path_for_sid(projects_dir, cwd, sid):
+    d = project_dir(projects_dir, cwd)
     for cand in (os.path.join(d, sid + ".jsonl"),
                  os.path.join(d, "sessions", sid + ".jsonl")):
         if os.path.isfile(cand):
@@ -501,8 +728,6 @@ def transcript_path_for_sid(cwd, sid):
 
 def summary_for(path):
     # Priority: first ai-title > last summary (in window) > first user text.
-    # v0 read only line 1, which is a {"type":"mode"} record on current
-    # Claude Code — summaries were almost always empty.
     if not path:
         return ""
     ai = summ = user = None
@@ -535,8 +760,10 @@ def summary_for(path):
                         user = c.strip()
     except Exception:
         pass
-    s = ai or summ or user or ""
-    s = " ".join(s.split()).replace("|", "/")
+    return ai or summ or user or ""
+
+def clean(s):
+    s = " ".join((s or "").split()).replace("|", "/")
     return s[:120]
 
 records = []
@@ -546,26 +773,28 @@ for line in raw_lines:
     line = line.rstrip("\n")
     if not line:
         continue
-    parts = line.split("|", 4)
-    if len(parts) < 5:
+    parts = line.split("|", 8)
+    if len(parts) < 9:
         continue
-    pid, source, flags, sid, cwd = parts
-    records.append({"pid": pid, "source": source, "flags": flags,
-                    "sid": sid, "cwd": cwd})
+    pid, source, kind, cfg, tty, name, flags, sid, cwd = parts
+    projects = os.path.join(cfg, "projects") if cfg else default_projects
+    records.append({"pid": pid, "source": source, "kind": kind, "cfg": cfg, "tty": tty,
+                    "name": name, "flags": flags, "sid": sid, "cwd": cwd,
+                    "projects": projects})
 
 groups = {}
 for r in records:
-    groups.setdefault(r["cwd"], []).append(r)
+    groups.setdefault((r["projects"], r["cwd"]), []).append(r)
 
 dropped = 0
-for cwd, recs in groups.items():
+for (projects, cwd), recs in groups.items():
     taken = set(r["sid"] for r in recs if r["sid"])
-    avail = [f for f in transcripts_for(cwd)
+    avail = [f for f in transcripts_for(projects, cwd)
              if os.path.splitext(os.path.basename(f))[0] not in taken]
     it = iter(avail)
     for r in recs:
         if r["sid"]:
-            r["tpath"] = transcript_path_for_sid(cwd, r["sid"])
+            r["tpath"] = transcript_path_for_sid(projects, cwd, r["sid"])
         else:
             f = next(it, None)
             if f is None:
@@ -578,9 +807,9 @@ for cwd, recs in groups.items():
 for r in records:
     if r.get("drop") or not r["sid"]:
         continue
-    sys.stdout.write("%s|%s|%s|%s|%s|%s\n" % (
-        r["pid"], r["cwd"], r["sid"], r["source"], r["flags"],
-        summary_for(r.get("tpath"))))
+    sys.stdout.write("%s|%s|%s|%s|%s|%s|%s|%s|%s\n" % (
+        r["pid"], r["cwd"], r["sid"], r["source"], r["flags"], r["kind"],
+        r["cfg"], r["tty"], clean(summary_for(r.get("tpath")) or r["name"])))
 
 if dropped:
     sys.stderr.write("Note: %d process(es) had no matching transcript; skipped.\n" % dropped)
@@ -588,23 +817,29 @@ PY
 
   # Final assembly: append the git branch per record.
   local branch summary
-  while IFS='|' read -r pid cwd sid source flags summary; do
+  while IFS='|' read -r pid cwd sid source flags kind cfg tty summary; do
     [ -z "$pid" ] && continue
     branch=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null)
-    printf '%s|%s|%s|%s|%s|%s|%s\n' "$pid" "$cwd" "$sid" "$branch" "$source" "$flags" "$summary"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$pid" "$cwd" "$sid" "$branch" "$source" "$flags" "$kind" "$cfg" "$tty" "$summary"
   done < "$resolved"
 
-  rm -f "$raw" "$cand" "$resolved"
+  rm -f "$raw" "$cand" "$reg" "$resolved"
 }
 
 # --- Snapshot I/O ------------------------------------------------------------
 write_snapshot() {
-  # stdin: collect_running records. Atomic write + history copy + prune.
-  # (Records go through a temp file: the python program itself occupies stdin.)
+  # stdin: collect_running records. $1 (optional): layouts JSON file.
+  # Atomic write + history copy + prune. When the snapshot being replaced was
+  # taken in an EARLIER boot, it is first preserved as prev-boot.json — so an
+  # auto-snapshot after an unplanned reboot can never clobber the set of
+  # sessions you had before it. (Records go through a temp file: the python
+  # program itself occupies stdin.)
   local recs
   recs=$(mktemp "${TMPDIR:-/tmp}/ch_snap.XXXXXX")
   cat > "$recs"
   SNAP_FILE="$SNAPSHOT_FILE" HIST_DIR="$HISTORY_DIR" HIST_KEEP="$HISTORY_KEEP" \
+  PREV_BOOT="$PREV_BOOT_FILE" BOOT_ID="$(boot_id)" LAYOUT_FILE="${1:-}" \
+  CARRY_LAYOUT="$LAYOUT_CAPTURE_FAILED" \
   SCOPE="$FILTER_MODE" TRIGGER="${CLAUDE_HIBERNATE_TRIGGER:-manual}" \
   TOOL_VERSION="$CLAUDE_HIBERNATE_VERSION" python3 - "$recs" <<'PY'
 import datetime, glob, json, os, shutil, sys
@@ -612,6 +847,7 @@ import datetime, glob, json, os, shutil, sys
 snap_file = os.environ["SNAP_FILE"]
 hist_dir = os.environ.get("HIST_DIR", "")
 keep = int(os.environ.get("HIST_KEEP", "10"))
+boot = os.environ.get("BOOT_ID", "")
 
 sessions = []
 with open(sys.argv[1]) as fh:
@@ -620,10 +856,10 @@ for line in rec_lines:
     line = line.rstrip("\n")
     if not line:
         continue
-    parts = line.split("|", 6)
-    if len(parts) < 7:
+    parts = line.split("|", 9)
+    if len(parts) < 10:
         continue
-    pid, cwd, sid, branch, source, flags, summary = parts
+    pid, cwd, sid, branch, source, flags, kind, cfg, tty, summary = parts
     entry = {
         "session_id": sid,
         "cwd": cwd,
@@ -631,23 +867,68 @@ for line in rec_lines:
         "summary": summary,
         "flags": flags.split(),
         "source": source,
+        "kind": kind or "interactive",
     }
+    if cfg:
+        entry["config_dir"] = cfg
+    if tty:
+        entry["tty"] = tty
     if pid.isdigit():
         entry["pid"] = int(pid)
     sessions.append(entry)
 
+layouts = {}
+lf = os.environ.get("LAYOUT_FILE", "")
+if lf and os.path.isfile(lf):
+    try:
+        with open(lf) as fh:
+            layouts = json.load(fh) or {}
+    except Exception:
+        layouts = {}
+
 doc = {
-    "schema": 2,
+    "schema": 3,
     "tool_version": os.environ.get("TOOL_VERSION", ""),
     "snapshot_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "boot_id": boot,
     "scope": os.environ.get("SCOPE", "repo"),
     "trigger": os.environ.get("TRIGGER", "manual"),
     "count": len(sessions),
     "sessions": sessions,
 }
+# A failed capture (iTerm2 busy, runtime broken) must not erase the last good
+# layout: carry it forward from the snapshot being replaced (same boot only),
+# marked stale.
+if not layouts and os.environ.get("CARRY_LAYOUT") == "1" and os.path.isfile(snap_file):
+    try:
+        with open(snap_file) as fh:
+            old = json.load(fh)
+        if old.get("boot_id") == boot and old.get("layouts"):
+            layouts = old["layouts"]
+            for v in layouts.values():
+                if isinstance(v, dict):
+                    v["stale"] = True
+    except Exception:
+        pass
+if layouts:
+    doc["layouts"] = layouts
 
 d = os.path.dirname(snap_file) or "."
 os.makedirs(d, exist_ok=True)
+
+# Preserve the last snapshot of a previous boot before replacing it.
+prev = os.environ.get("PREV_BOOT", "")
+if prev and boot and os.path.isfile(snap_file):
+    try:
+        with open(snap_file) as fh:
+            old = json.load(fh)
+        if old.get("boot_id") and old.get("boot_id") != boot:
+            tmp = prev + ".tmp.%d" % os.getpid()
+            shutil.copy2(snap_file, tmp)
+            os.replace(tmp, prev)
+    except Exception:
+        pass
+
 tmp = os.path.join(d, ".snapshot.tmp.%d" % os.getpid())
 with open(tmp, "w") as fh:
     fh.write(json.dumps(doc, indent=2) + "\n")
@@ -672,10 +953,77 @@ PY
   return $rc
 }
 
+# select_snapshot: the snapshot wake/list should use (path on stdout, a note
+# on stderr when it is not the obvious one).
+#   --from current | prev-boot | <path>   explicit choice
+#   default: prev-boot.json if it is from an earlier boot, was never woken,
+#            and snapshot.json has since been overwritten in THIS boot (i.e.
+#            an auto-snapshot ran after an unplanned reboot); else the
+#            current snapshot (or the legacy v0 file).
+select_snapshot() {
+  case "$WAKE_FROM" in
+    current) snapshot_for_read; return ;;
+    prev-boot)
+      [ -f "$PREV_BOOT_FILE" ] && printf '%s\n' "$PREV_BOOT_FILE"
+      return ;;
+    "") ;;
+    *) [ -f "$WAKE_FROM" ] && printf '%s\n' "$WAKE_FROM"; return ;;
+  esac
+  if [ -f "$PREV_BOOT_FILE" ] && [ -f "$SNAPSHOT_FILE" ]; then
+    local pick
+    pick=$(python3 - "$SNAPSHOT_FILE" "$PREV_BOOT_FILE" "$WOKEN_FILE" "$(boot_id)" <<'PY' 2>/dev/null
+import json, sys
+def load(p):
+    try:
+        with open(p) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+cur, prev, woken, boot = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3]), sys.argv[4]
+prev_key = [prev.get("snapshot_at"), prev.get("boot_id")]
+if (boot and prev.get("boot_id") and prev.get("boot_id") != boot
+        and cur.get("boot_id") == boot and prev.get("count", 0)
+        and [woken.get("snapshot_at"), woken.get("boot_id")] != prev_key):
+    print("prev")
+PY
+)
+    if [ "$pick" = "prev" ]; then
+      err "Note: using the snapshot from before the last reboot ($PREV_BOOT_FILE);"
+      err "      pass --from current for the newest snapshot instead."
+      printf '%s\n' "$PREV_BOOT_FILE"
+      return
+    fi
+  fi
+  snapshot_for_read
+}
+
+mark_woken() {
+  # Remember which snapshot was woken, so select_snapshot stops preferring it.
+  python3 - "$1" "$WOKEN_FILE" <<'PY' 2>/dev/null || true
+import datetime, json, os, sys
+try:
+    with open(sys.argv[1]) as fh:
+        doc = json.load(fh)
+except Exception:
+    sys.exit(0)
+rec = {"snapshot_at": doc.get("snapshot_at"), "boot_id": doc.get("boot_id"),
+       "woken_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+os.makedirs(os.path.dirname(sys.argv[2]) or ".", exist_ok=True)
+tmp = sys.argv[2] + ".tmp"
+with open(tmp, "w") as fh:
+    fh.write(json.dumps(rec) + "\n")
+os.replace(tmp, sys.argv[2])
+PY
+}
+
+# Field separator for wake records: ASCII unit separator (non-whitespace, so
+# empty fields survive `read`).
+US=$(printf '\037')
+
 read_snapshot_records() {
-  # $1 = snapshot path. Emits "cwd<TAB>sid<TAB>flags" per session; skips (with
-  # a stderr notice) sessions whose cwd no longer exists. Accepts schema 1
-  # (the v0 format) and schema 2.
+  # $1 = snapshot path. Emits "cwd US sid US flags US kind US config_dir" per
+  # session (newline-terminated); skips (with a stderr notice) sessions whose
+  # cwd no longer exists. Accepts schema 1 (v0), 2 and 3.
   python3 - "$1" <<'PY'
 import json, os, sys
 try:
@@ -693,24 +1041,77 @@ for s in doc.get("sessions", []):
     if not os.path.isdir(cwd):
         sys.stderr.write("Skipping (cwd gone): %s\n" % cwd)
         continue
-    sys.stdout.write("%s\t%s\t%s\n" % (cwd, sid, " ".join(flags)))
+    sys.stdout.write("\x1f".join([cwd, sid, " ".join(flags), s.get("kind") or "interactive",
+                                  s.get("config_dir") or ""]) + "\n")
 PY
 }
 
 # --- Resume-command construction ----------------------------------------------
+# claude-as (github.com/SteveVitali/claude-as) runs one Claude Code account per
+# config dir ~/.claude-<name> (marked by a .claude-as file). Its launcher does
+# more than set CLAUDE_CONFIG_DIR (a permission hook for shared projects/,
+# CLAUDE_AS_PROFILE, default-profile handling), so sessions that ran under a
+# claude-as profile are resumed THROUGH it: `claude-as <name> --resume <id>`.
+claude_as_profile() {
+  # $1=config dir -> claude-as profile name (stdout), when claude-as is on
+  # PATH and the dir is one of its profiles.
+  [ "${CLAUDE_HIBERNATE_NO_CLAUDE_AS:-0}" = "1" ] && return 1
+  command -v claude-as >/dev/null 2>&1 || return 1
+  local n
+  case "$1" in
+    "$HOME"/.claude-*)
+      n=${1#"$HOME"/.claude-}
+      case "$n" in ''|*/*) return 1 ;; esac
+      [ -f "$1/.claude-as" ] || return 1
+      printf '%s' "$n" ;;
+    *) return 1 ;;
+  esac
+}
+
+shq() {
+  # POSIX single-quote shell quoting; bare when the value is plainly safe.
+  # (Not printf %q: bash 3.2's %q corrupts multibyte characters, which broke
+  # every resume command for a non-ASCII directory such as ~/Rhēma.)
+  case "$1" in
+    ''|*[!A-Za-z0-9_./:=@%+,-]*)
+      printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+config_prefix() {
+  # $1=config dir. "CLAUDE_CONFIG_DIR=… " when the session lives in a
+  # non-default config dir (a claude-as style profile); empty otherwise.
+  if [ -n "$1" ] && [ "$1" != "$HOME/.claude" ]; then
+    printf 'CLAUDE_CONFIG_DIR=%s ' "$(shq "$1")"
+  fi
+}
+
 resume_cmd() {
-  # $1=sid $2=flags — the claude invocation (no cd; for cwd-aware backends).
-  local out="claude --resume $1" f
+  # $1=sid $2=flags $3=config dir [$4=bg] — the claude invocation (no cd; for
+  # cwd-aware backends). Account selection, in order: --profile (everything
+  # under one claude-as profile), the session's own claude-as profile, else
+  # CLAUDE_CONFIG_DIR=<its config dir> for non-default dirs.
+  local out f prof
+  if [ -n "$WAKE_PROFILE" ]; then
+    out="claude-as $(shq "$WAKE_PROFILE")"
+  elif [ -z "${CLAUDE_HIBERNATE_CLAUDE_CMD:-}" ] && prof=$(claude_as_profile "${3:-}"); then
+    out="claude-as $(shq "$prof")"
+  else
+    out="$(config_prefix "${3:-}")${CLAUDE_HIBERNATE_CLAUDE_CMD:-claude}"
+  fi
+  [ "${4:-}" = "bg" ] && out="$out --bg"
+  out="$out --resume $1"
   set -f
-  for f in $2; do out="$out $(printf '%q' "$f")"; done
+  for f in $2; do out="$out $(shq "$f")"; done
   set +f
   [ "$FORK" = "1" ] && out="$out --fork-session"
   printf '%s' "$out"
 }
 
 shell_cmd() {
-  # $1=cwd $2=sid $3=flags — full `cd … && claude …` string.
-  printf 'cd %s && %s' "$(printf '%q' "$1")" "$(resume_cmd "$2" "$3")"
+  # $1=cwd $2=sid $3=flags $4=config dir [$5=bg] — full `cd … && claude …`.
+  printf 'cd %s && %s' "$(shq "$1")" "$(resume_cmd "$2" "$3" "${4:-}" "${5:-}")"
 }
 
 # --- Launchers ----------------------------------------------------------------
@@ -753,23 +1154,23 @@ resolve_launcher() {
   printf 'print\n'
 }
 
-# Each launcher reads NUL-delimited "cwd<TAB>sid<TAB>flags" records from $1.
-TAB=$(printf '\t')
+# Each launcher reads NUL-delimited "cwd US sid US flags US config_dir"
+# records from $1 (US = ASCII unit separator).
 
 launch_print() {
-  local cwd sid flags
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
-    printf '%s\n' "$(shell_cmd "$cwd" "$sid" "$flags")"
+  local cwd sid flags cfg
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    printf '%s\n' "$(shell_cmd "$cwd" "$sid" "$flags" "$cfg")"
   done < "$1"
 }
 
 launch_tmux() {
-  local recfile="$1" cwd sid flags name wname cmd n i
+  local recfile="$1" cwd sid flags cfg name wname cmd n i
   if [ -n "${TMUX:-}" ]; then
     n=0
-    while IFS="$TAB" read -r -d '' cwd sid flags; do
+    while IFS="$US" read -r -d '' cwd sid flags cfg; do
       wname=$(basename "$cwd")
-      cmd="$(resume_cmd "$sid" "$flags"); exec \${SHELL:-/bin/sh}"
+      cmd="$(resume_cmd "$sid" "$flags" "$cfg"); exec \${SHELL:-/bin/sh}"
       tmux new-window -c "$cwd" -n "$wname" "$cmd"
       n=$((n + 1))
     done < "$recfile"
@@ -782,9 +1183,9 @@ launch_tmux() {
       i=$((i + 1))
     done
     n=0
-    while IFS="$TAB" read -r -d '' cwd sid flags; do
+    while IFS="$US" read -r -d '' cwd sid flags cfg; do
       wname=$(basename "$cwd")
-      cmd="$(resume_cmd "$sid" "$flags"); exec \${SHELL:-/bin/sh}"
+      cmd="$(resume_cmd "$sid" "$flags" "$cfg"); exec \${SHELL:-/bin/sh}"
       if [ "$n" = "0" ]; then
         tmux new-session -d -s "$name" -c "$cwd" -n "$wname" "$cmd"
       else
@@ -801,10 +1202,10 @@ launch_tmux() {
 # AppleScript is generated by Python because iTerm2 splits form a binary tree —
 # an even grid needs per-pane bookkeeping. Test seam: CLAUDE_HIBERNATE_OSA_CMD.
 launch_iterm2() {
-  local recfile="$1" cmdfile cwd sid flags
+  local recfile="$1" cmdfile cwd sid flags cfg
   cmdfile=$(mktemp "${TMPDIR:-/tmp}/ch_osacmds.XXXXXX")
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
-    printf '%s\0' "$(shell_cmd "$cwd" "$sid" "$flags")"
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    printf '%s\0' "$(shell_cmd "$cwd" "$sid" "$flags" "$cfg")"
   done < "$recfile" > "$cmdfile"
   python3 - "$cmdfile" <<'PY' | "$OSA_CMD"
 import math
@@ -849,9 +1250,9 @@ PY
 launch_terminal() {
   # Terminal.app cannot script arbitrary panes, and scripting real tabs needs
   # System Events accessibility permissions — so: ONE WINDOW per session.
-  local recfile="$1" cwd sid flags cmd esc
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
-    cmd=$(shell_cmd "$cwd" "$sid" "$flags")
+  local recfile="$1" cwd sid flags cfg cmd esc
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    cmd=$(shell_cmd "$cwd" "$sid" "$flags" "$cfg")
     esc=$(printf '%s' "$cmd" | sed 's/\\/\\\\/g; s/"/\\"/g')
     "$OSA_CMD" <<OSA
 tell application "Terminal"
@@ -863,51 +1264,51 @@ OSA
 }
 
 launch_kitty() {
-  local recfile="$1" cwd sid flags shell
+  local recfile="$1" cwd sid flags cfg shell
   shell="${SHELL:-/bin/sh}"
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
     if command -v kitty >/dev/null 2>&1; then
-      kitty --detach --directory "$cwd" "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell" 2>/dev/null \
-        || open -na kitty.app --args --directory "$cwd" "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell"
+      kitty --detach --directory "$cwd" "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell" 2>/dev/null \
+        || open -na kitty.app --args --directory "$cwd" "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell"
     else
-      open -na kitty.app --args --directory "$cwd" "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell"
+      open -na kitty.app --args --directory "$cwd" "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell"
     fi
   done < "$recfile"
 }
 
 launch_wezterm() {
-  local recfile="$1" cwd sid flags shell
+  local recfile="$1" cwd sid flags cfg shell
   shell="${SHELL:-/bin/sh}"
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
     if wezterm cli list >/dev/null 2>&1; then
-      wezterm cli spawn --cwd "$cwd" -- "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell" >/dev/null
+      wezterm cli spawn --cwd "$cwd" -- "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell" >/dev/null
     else
-      wezterm start --cwd "$cwd" -- "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell" >/dev/null 2>&1 &
+      wezterm start --cwd "$cwd" -- "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell" >/dev/null 2>&1 &
     fi
   done < "$recfile"
 }
 
 launch_alacritty() {
-  local recfile="$1" cwd sid flags shell
+  local recfile="$1" cwd sid flags cfg shell
   shell="${SHELL:-/bin/sh}"
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
-    if ! alacritty msg create-window --working-directory "$cwd" -e "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell" 2>/dev/null; then
-      alacritty --working-directory "$cwd" -e "$shell" -lc "$(resume_cmd "$sid" "$flags"); exec $shell" >/dev/null 2>&1 &
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    if ! alacritty msg create-window --working-directory "$cwd" -e "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell" 2>/dev/null; then
+      alacritty --working-directory "$cwd" -e "$shell" -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec $shell" >/dev/null 2>&1 &
     fi
   done < "$recfile"
 }
 
 launch_gnome_terminal() {
-  local recfile="$1" cwd sid flags
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
-    gnome-terminal --tab --working-directory="$cwd" -- bash -lc "$(resume_cmd "$sid" "$flags"); exec bash"
+  local recfile="$1" cwd sid flags cfg
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    gnome-terminal --tab --working-directory="$cwd" -- bash -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec bash"
   done < "$recfile"
 }
 
 launch_konsole() {
-  local recfile="$1" cwd sid flags
-  while IFS="$TAB" read -r -d '' cwd sid flags; do
-    konsole --new-tab --workdir "$cwd" -e bash -lc "$(resume_cmd "$sid" "$flags"); exec bash" >/dev/null 2>&1 &
+  local recfile="$1" cwd sid flags cfg
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    konsole --new-tab --workdir "$cwd" -e bash -lc "$(resume_cmd "$sid" "$flags" "$cfg"); exec bash" >/dev/null 2>&1 &
   done < "$recfile"
 }
 
@@ -933,27 +1334,552 @@ dispatch_launcher() {
   esac
 }
 
+# --- Terminal layouts (iTerm2) -------------------------------------------------
+# hibernate --all records every iTerm2 window: frame, full-screen state, tabs,
+# and each tab's exact split tree with per-pane size, profile and font. Each
+# pane is tied to the Claude session running in it (by tty); panes running
+# something else keep their cwd and foreground command. wake rebuilds the same
+# windows, resumes each session in its own pane, cd's the other panes back and
+# TYPES (never runs) their previous command.
+#
+# Reading the split tree needs iTerm2's Python API: AppleScript only exposes a
+# flat pane list, which cannot tell a 2x2 grid split by columns from one split
+# by rows. `claude-hibernate iterm setup` installs the `iterm2` module into a
+# private venv. Without it, capture is skipped (wake falls back to a grid);
+# restore of an existing layout falls back to AppleScript (same tree, sizes
+# not adjusted).
+
+iterm_python() {
+  local py="${CLAUDE_HIBERNATE_ITERM_PYTHON:-$ITERM_VENV/bin/python}"
+  [ -x "$py" ] || return 1
+  "$py" -c 'import iterm2' >/dev/null 2>&1 || return 1
+  printf '%s\n' "$py"
+}
+
+iterm_running() {
+  # Never start iTerm2 just to look at it: a capture only talks to a running
+  # instance (asking for an API cookie via AppleScript would launch it).
+  # (ps, not pgrep: macOS pgrep can miss GUI app processes.)
+  # shellcheck disable=SC2009
+  [ "$OS_NAME" = "Darwin" ] && ps -axo comm= 2>/dev/null | grep -q '/iTerm[^/]*\.app/Contents/MacOS/iTerm2$'
+}
+
+# The helper runs under the iterm2-enabled python: `capture` prints the raw
+# window/tab/split tree as JSON; `restore <plan.json>` rebuilds a plan.
+iterm_helper_py() {
+  cat <<'PY'
+import asyncio, json, os, sys
+import iterm2
+
+TIMEOUT = float(os.environ.get("CLAUDE_HIBERNATE_ITERM_TIMEOUT", "90"))
+
+def dump(n):
+    if isinstance(n, iterm2.Splitter):
+        return {"split": "vertical" if n.vertical else "horizontal",
+                "children": [dump(c) for c in n.children]}
+    return {"guid": n.session_id, "cols": n.grid_size.width, "rows": n.grid_size.height}
+
+def leaves_of(n, out):
+    if "children" in n:
+        for c in n["children"]:
+            leaves_of(c, out)
+    else:
+        out.append(n)
+    return out
+
+async def capture(conn):
+    app = await iterm2.async_get_app(conn)
+    wins = []
+    for w in app.terminal_windows:
+        fr = await w.async_get_frame()
+        try:
+            fullscreen = bool(await w.async_get_fullscreen())
+        except Exception:
+            fullscreen = False
+        tabs = []
+        for t in w.tabs:
+            root = dump(t.root)
+            for leaf in leaves_of(root, []):
+                s = app.get_session_by_id(leaf["guid"])
+                if s is None:
+                    continue
+                try:
+                    leaf["tty"] = await s.async_get_variable("tty") or ""
+                except Exception:
+                    leaf["tty"] = ""
+                try:
+                    p = await s.async_get_profile()
+                    leaf["profile"] = p.name or ""
+                    leaf["font"] = p.normal_font or ""
+                except Exception:
+                    pass
+            tabs.append({"root": root})
+        cur = 0
+        for i, t in enumerate(w.tabs):
+            if w.current_tab is not None and t.tab_id == w.current_tab.tab_id:
+                cur = i
+        wins.append({"frame": [fr.origin.x, fr.origin.y, fr.size.width, fr.size.height],
+                     "fullscreen": fullscreen, "current_tab": cur, "tabs": tabs})
+    return {"windows": wins}
+
+async def make_window(conn, profile):
+    try:
+        win = await iterm2.Window.async_create(conn, profile=profile or None)
+    except Exception:
+        win = await iterm2.Window.async_create(conn)
+    app = await iterm2.async_get_app(conn)
+    await app.async_refresh()
+    return app.get_window_by_id(win.window_id) or win
+
+async def split(session, vertical, profile):
+    try:
+        return await session.async_split_pane(vertical=vertical, profile=profile or None)
+    except Exception:
+        return await session.async_split_pane(vertical=vertical)
+
+async def build(node, session, out):
+    if "children" not in node:
+        out.append((node, session))
+        return
+    kids = node["children"]
+    sessions, cur = [session], session
+    first = leaves_of(node, [])[0]
+    for _ in kids[1:]:
+        cur = await split(cur, node["split"] == "vertical", first.get("profile"))
+        sessions.append(cur)
+    for k, s in zip(kids, sessions):
+        await build(k, s, out)
+
+async def size_tab(tab, placed):
+    for node, s in placed:
+        if node.get("cols") and node.get("rows"):
+            s.preferred_size = iterm2.Size(int(node["cols"]), int(node["rows"]))
+    await tab.async_update_layout()
+
+async def restore(conn, plan):
+    panes = 0
+    for w in plan.get("windows", []):
+        first_leaf = leaves_of(w["tabs"][0]["root"], [])[0]
+        win = await make_window(conn, first_leaf.get("profile"))
+        all_tabs = []
+        for ti, t in enumerate(w["tabs"]):
+            if ti == 0:
+                tab = win.tabs[0]
+            else:
+                try:
+                    tab = await win.async_create_tab(profile=leaves_of(t["root"], [])[0].get("profile") or None)
+                except Exception:
+                    tab = await win.async_create_tab()
+            placed = []
+            await build(t["root"], tab.current_session or tab.sessions[0], placed)
+            for node, s in placed:
+                if node.get("font"):
+                    try:
+                        lp = iterm2.LocalWriteOnlyProfile()
+                        lp.set_normal_font(node["font"])
+                        await s.async_set_profile_properties(lp)
+                    except Exception:
+                        pass
+            all_tabs.append((tab, placed))
+        fr = w.get("frame")
+        if fr and len(fr) == 4:
+            try:
+                await win.async_set_frame(iterm2.Frame(iterm2.Point(fr[0], fr[1]), iterm2.Size(fr[2], fr[3])))
+            except Exception:
+                pass
+        if w.get("fullscreen"):
+            try:
+                await win.async_set_fullscreen(True)
+                await asyncio.sleep(2.0)       # let the full-screen animation settle
+            except Exception:
+                pass
+        for tab, placed in all_tabs:
+            await size_tab(tab, placed)
+        for tab, placed in all_tabs:
+            for node, s in placed:
+                for text, newline in node.get("send", []):
+                    await s.async_send_text(text + ("\n" if newline else ""))
+                panes += 1
+        cur = w.get("current_tab", 0)
+        if 0 < cur < len(all_tabs):
+            try:
+                await all_tabs[cur][0].async_activate()
+            except Exception:
+                pass
+    return {"windows": len(plan.get("windows", [])), "panes": panes}
+
+def main():
+    mode = sys.argv[1]
+    async def run(conn):
+        if mode == "capture":
+            res = await asyncio.wait_for(capture(conn), TIMEOUT)
+        else:
+            with open(sys.argv[2]) as fh:
+                plan = json.load(fh)
+            res = await asyncio.wait_for(restore(conn, plan), TIMEOUT)
+        print(json.dumps(res))
+    iterm2.run_until_complete(run, retry=False)
+
+main()
+PY
+}
+
+# capture_layouts <records-file>: print the layouts JSON for the snapshot
+# ({"iterm2": {...}}), or nothing. Only for --all snapshots: a layout is a
+# whole-screen thing, and a --repo snapshot does not own every pane in it.
+LAYOUT_CAPTURE_FAILED=0
+capture_layouts() {
+  # (Call without a subshell — e.g. `capture_layouts f > out` — so that
+  # LAYOUT_CAPTURE_FAILED reaches write_snapshot.)
+  [ "$FILTER_MODE" = "all" ] || return 0
+  [ "$NO_LAYOUT" = "1" ] && return 0
+  [ "${CLAUDE_HIBERNATE_NO_LAYOUT:-0}" = "1" ] && return 0
+  local recs="$1" rawf py
+  rawf=$(mktemp "${TMPDIR:-/tmp}/ch_layout.XXXXXX")
+  if [ -n "${CLAUDE_HIBERNATE_ITERM_CAPTURE_FIXTURE:-}" ]; then
+    cat "$CLAUDE_HIBERNATE_ITERM_CAPTURE_FIXTURE" > "$rawf"     # test seam
+    [ -s "$rawf" ] || LAYOUT_CAPTURE_FAILED=1                  # empty = failed capture
+  elif iterm_running; then
+    if py=$(iterm_python); then
+      if ! iterm_helper_py | "$py" - capture > "$rawf" 2>>"$STATE_DIR/layout.log"; then
+        : > "$rawf"
+        LAYOUT_CAPTURE_FAILED=1
+        printf '%s capture failed (iTerm2 Python API); keeping the previous layout\n' "$(date '+%F %T')" >> "$STATE_DIR/layout.log"
+      fi
+    else
+      LAYOUT_CAPTURE_FAILED=1
+      printf '%s iTerm2 is running but the layout runtime is missing; run: claude-hibernate iterm setup\n' "$(date '+%F %T')" >> "$STATE_DIR/layout.log"
+    fi
+  fi
+  if [ -s "$rawf" ]; then
+    python3 - "$rawf" "$recs" <<'PY'
+import datetime, json, os, subprocess, sys
+
+try:
+    with open(sys.argv[1]) as fh:
+        raw = json.load(fh)
+except Exception:
+    sys.exit(0)
+
+# tty -> interactive session (from the records just collected)
+by_tty = {}
+with open(sys.argv[2]) as fh:
+    for line in fh:
+        p = line.rstrip("\n").split("|", 9)
+        if len(p) == 10 and p[8] and p[6] != "bg":
+            by_tty[p[8]] = {"session_id": p[2], "cwd": p[1]}
+
+procs = {}
+try:
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,tty=,stat=,args="],
+                         capture_output=True, text=True, timeout=30).stdout
+except Exception:
+    out = ""
+for line in out.splitlines():
+    f = line.split(None, 4)
+    if len(f) < 4 or not f[0].isdigit():
+        continue
+    procs[int(f[0])] = {"pid": int(f[0]), "ppid": int(f[1]) if f[1].isdigit() else 0,
+                        "tty": f[2], "stat": f[3], "args": f[4] if len(f) > 4 else ""}
+
+def cwd_of(pid):
+    try:
+        out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return ""
+    for l in out.splitlines():
+        if l.startswith("n"):
+            return l[1:]
+    return ""
+
+def is_shell(args):
+    tok = (args.split() or [""])[0]
+    base = os.path.basename(tok.lstrip("-"))
+    return tok.startswith("-") or base in ("zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "nu", "xonsh")
+
+def pane_state(tty):
+    on = [p for p in procs.values() if p["tty"] == tty]
+    if not on:
+        return {}
+    pids = set(p["pid"] for p in on)
+    shells = [p for p in on if is_shell(p["args"]) and p["args"].startswith("-")] or \
+             [p for p in on if is_shell(p["args"]) and p["ppid"] not in pids] or \
+             [p for p in on if p["ppid"] not in pids]
+    shell = min(shells, key=lambda p: p["pid"]) if shells else None
+    fg = [p for p in on if "+" in p["stat"]]
+    fgset = set(p["pid"] for p in fg)
+    top = [p for p in fg if p["ppid"] not in fgset and (shell is None or p["pid"] != shell["pid"])]
+    st = {}
+    if top:
+        job = top[0]
+        st["command"] = " ".join(job["args"].split())
+        st["cwd"] = cwd_of(job["pid"]) or (cwd_of(shell["pid"]) if shell else "")
+    elif shell:
+        st["cwd"] = cwd_of(shell["pid"])
+    return st
+
+def annotate(n):
+    if "children" in n:
+        for c in n["children"]:
+            annotate(c)
+        return
+    tty = os.path.basename(n.pop("tty", "") or "")
+    n.pop("guid", None)
+    if tty:
+        n["tty"] = tty
+    if tty in by_tty:
+        n.update(by_tty[tty])
+    elif tty:
+        n.update({k: v for k, v in pane_state(tty).items() if v})
+
+wins = raw.get("windows") or []
+for w in wins:
+    for t in w.get("tabs", []):
+        annotate(t["root"])
+if wins:
+    print(json.dumps({"iterm2": {
+        "captured_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "windows": wins}}))
+PY
+  fi
+  rm -f "$rawf"
+}
+
+# layout_summary <snapshot>: one line per window, e.g.
+#   iTerm2 window 1 (full screen) tab 1: 4 columns [3|3|3|5] — 14 panes (11 claude)
+layout_summary() {
+  python3 - "$1" <<'PY' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        doc = json.load(fh)
+except Exception:
+    sys.exit(0)
+lay = (doc.get("layouts") or {}).get("iterm2") or {}
+def leaves(n):
+    return sum((leaves(c) for c in n["children"]), []) if "children" in n else [n]
+def shape(n):
+    if "children" not in n:
+        return "1"
+    kids = n["children"]
+    if n["split"] == "vertical" and all("children" not in c or c["split"] == "horizontal" for c in kids):
+        return "%d columns [%s]" % (len(kids), "|".join(str(len(leaves(c))) for c in kids))
+    if n["split"] == "horizontal" and all("children" not in c or c["split"] == "vertical" for c in kids):
+        return "%d rows [%s]" % (len(kids), "|".join(str(len(leaves(c))) for c in kids))
+    return "nested splits"
+for wi, w in enumerate(lay.get("windows", []), 1):
+    for ti, t in enumerate(w.get("tabs", []), 1):
+        ls = leaves(t["root"])
+        nc = sum(1 for l in ls if l.get("session_id"))
+        print("iTerm2 window %d%s tab %d: %s, %d pane(s) (%d claude, %d other)" % (
+            wi, " (full screen)" if w.get("fullscreen") else "", ti, shape(t["root"]),
+            len(ls), nc, len(ls) - nc))
+PY
+}
+
+has_iterm_layout() {
+  python3 - "$1" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1]) as fh:
+    doc = json.load(fh)
+sys.exit(0 if ((doc.get("layouts") or {}).get("iterm2") or {}).get("windows") else 1)
+PY
+}
+
+# launch_iterm2_layout <snapshot> <recfile>: rebuild the captured iTerm2
+# windows; sessions that had no pane in them get the usual grid window.
+launch_iterm2_layout() {
+  local snap="$1" recfile="$2" cmdmap plan extras extrafile py res cwd sid flags cfg
+  cmdmap=$(mktemp "${TMPDIR:-/tmp}/ch_cmdmap.XXXXXX")
+  plan=$(mktemp "${TMPDIR:-/tmp}/ch_plan.XXXXXX")
+  extrafile=$(mktemp "${TMPDIR:-/tmp}/ch_extra.XXXXXX")
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    printf '%s\037%s\n' "$sid" "$(shell_cmd "$cwd" "$sid" "$flags" "$cfg")"
+  done < "$recfile" > "$cmdmap"
+
+  if ! extras=$(python3 - "$snap" "$cmdmap" "$plan" <<'PY'
+import json, os, shlex, sys
+with open(sys.argv[1]) as fh:
+    doc = json.load(fh)
+cmds = {}
+with open(sys.argv[2]) as fh:
+    for line in fh:
+        sid, _, cmd = line.rstrip("\n").partition("\x1f")
+        if sid:
+            cmds[sid] = cmd
+placed = set()
+def plan_leaf(n):
+    out = {k: n[k] for k in ("cols", "rows", "profile", "font") if n.get(k)}
+    sid, cwd = n.get("session_id"), n.get("cwd") or ""
+    send = []
+    if sid and sid in cmds and sid not in placed:
+        placed.add(sid)
+        send.append([cmds[sid], True])
+    else:
+        if cwd and os.path.isdir(cwd):
+            send.append(["cd " + shlex.quote(cwd), True])
+        if not sid and n.get("command"):
+            send.append([n["command"], False])     # typed, never run
+    out["send"] = send
+    return out
+def plan_node(n):
+    if "children" in n:
+        return {"split": n["split"], "children": [plan_node(c) for c in n["children"]]}
+    return plan_leaf(n)
+wins = []
+for w in ((doc.get("layouts") or {}).get("iterm2") or {}).get("windows", []):
+    tabs = [{"root": plan_node(t["root"])} for t in w.get("tabs", [])]
+    if tabs:
+        wins.append({"frame": w.get("frame"), "fullscreen": w.get("fullscreen", False),
+                     "current_tab": w.get("current_tab", 0), "tabs": tabs})
+with open(sys.argv[3], "w") as fh:
+    json.dump({"windows": wins}, fh)
+for sid in cmds:
+    if sid not in placed:
+        print(sid)
+PY
+); then
+    err "Could not build a plan from the captured layout; using a plain grid."
+    rm -f "$cmdmap" "$plan" "$extrafile"
+    launch_iterm2 "$recfile"
+    return
+  fi
+  info "Restoring the captured iTerm2 layout..."
+  if [ "$OSA_CMD" = "/usr/bin/osascript" ] && ! iterm_running; then
+    # After a reboot iTerm2 may not be up yet; the Python API needs it running.
+    open -a iTerm >/dev/null 2>&1 || open -a iTerm2 >/dev/null 2>&1 || true
+    local waited=0
+    while ! iterm_running && [ "$waited" -lt 30 ]; do sleep 1; waited=$((waited + 1)); done
+    sleep 3
+  fi
+  if py=$(iterm_python) && res=$(iterm_helper_py | "$py" - restore "$plan" 2>>"$STATE_DIR/layout.log"); then
+    info "Rebuilt $(printf '%s' "$res" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%d window(s), %d pane(s)" % (d["windows"], d["panes"]))' 2>/dev/null) via the iTerm2 Python API."
+  else
+    [ -n "$(iterm_python)" ] && err "iTerm2 Python API restore failed (see $STATE_DIR/layout.log); using AppleScript."
+    python3 - "$plan" <<'PY' | "$OSA_CMD"
+import json, sys
+with open(sys.argv[1]) as fh:
+    plan = json.load(fh)
+def esc(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+lines = ['tell application "iTerm2"', "  activate"]
+counter = [0]
+def var():
+    counter[0] += 1
+    return "s%d" % counter[0]
+def build(n, v):
+    if "children" not in n:
+        for text, newline in n.get("send", []):
+            lines.append('  tell %s to write text "%s"%s' % (v, esc(text), "" if newline else " newline no"))
+        return
+    vs, cur = [v], v
+    for _ in n["children"][1:]:
+        nv = var()
+        lines.append("  tell %s to set %s to (split %s with default profile)" % (
+            cur, nv, "vertically" if n["split"] == "vertical" else "horizontally"))
+        vs.append(nv)
+        cur = nv
+    for c, cv in zip(n["children"], vs):
+        build(c, cv)
+for wi, w in enumerate(plan["windows"]):
+    lines.append("  set w%d to (create window with default profile)" % wi)
+    for ti, t in enumerate(w["tabs"]):
+        if ti:
+            lines.append("  tell w%d to create tab with default profile" % wi)
+        v = var()
+        lines.append("  set %s to (current session of w%d)" % (v, wi))
+        build(t["root"], v)
+lines.append("end tell")
+print("\n".join(lines))
+PY
+  fi
+
+  if [ -n "$extras" ]; then
+    while IFS="$US" read -r -d '' cwd sid flags cfg; do
+      case "
+$extras
+" in *"
+$sid
+"*) printf '%s\037%s\037%s\037%s\0' "$cwd" "$sid" "$flags" "$cfg" ;; esac
+    done < "$recfile" > "$extrafile"
+    info "$(printf '%s\n' "$extras" | grep -c .) session(s) had no pane in the captured layout; opening them in a grid window..."
+    launch_iterm2 "$extrafile"
+  fi
+  rm -f "$cmdmap" "$plan" "$extrafile"
+}
+
+# launch_bg <recfile>: restart background sessions with `claude --bg
+# --resume <id>` (same id, back in the background; Claude Code's own
+# `claude agents` / `claude attach` then manage them).
+launch_bg() {
+  local recfile="$1" cmds cwd sid flags cfg
+  cmds=$(mktemp "${TMPDIR:-/tmp}/ch_bg.XXXXXX")
+  while IFS="$US" read -r -d '' cwd sid flags cfg; do
+    printf '%s\0' "$(shell_cmd "$cwd" "$sid" "$flags" "$cfg" bg)"
+  done < "$recfile" > "$cmds"
+  QUIET="$QUIET" LOG="$STATE_DIR/wake-bg.log" python3 - "$cmds" <<'PY'
+import os, subprocess, sys
+with open(sys.argv[1], "rb") as fh:
+    cmds = [c for c in fh.read().decode("utf-8", "replace").split("\0") if c]
+ok = 0
+os.makedirs(os.path.dirname(os.environ["LOG"]), exist_ok=True)
+with open(os.environ["LOG"], "a") as log:
+    for c in cmds:
+        log.write("$ %s\n" % c)
+        log.flush()
+        try:
+            r = subprocess.run(["/bin/bash", "-c", c], stdin=subprocess.DEVNULL,
+                               stdout=log, stderr=log, timeout=120)
+            if r.returncode == 0:
+                ok += 1
+            else:
+                sys.stderr.write("Background resume failed (exit %d): %s\n" % (r.returncode, c))
+        except subprocess.TimeoutExpired:
+            sys.stderr.write("Background resume timed out: %s\n" % c)
+if os.environ.get("QUIET") != "1" and cmds:
+    print("Restarted %d of %d background session(s) (claude agents lists them; log: %s)." % (
+        ok, len(cmds), os.environ["LOG"]))
+PY
+  rm -f "$cmds"
+}
+
 # --- Commands ------------------------------------------------------------------
 
+profile_label() {
+  # Display name for a config dir: "-" (unknown/default), "default", or the
+  # profile suffix of ~/.claude-<name>.
+  case "$1" in
+    "") printf '%s' "-" ;;
+    "$HOME/.claude") printf 'default' ;;
+    *) local b; b=$(basename "$1"); b=${b#.claude-}; printf '%s' "$b" ;;
+  esac
+}
+
+# shellcheck disable=SC2059  # $fmt is our own constant format string
 print_session_table() {
   # stdin: collect_running records. $1 = "live" to include the PID column.
-  local mode="${1:-snapshot}" pid cwd sid branch source flags summary short_cwd
+  local mode="${1:-snapshot}" pid cwd sid branch source flags kind cfg tty summary short_cwd prof fmt
+  fmt='%-30s  %-36s  %-20s  %-9s  %-4s  %-9s  %-30s  %s\n'
   if [ "$mode" = "live" ]; then
-    printf '%-7s  %-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "PID" "CWD" "SESSION ID" "BRANCH" "SRC" "FLAGS" "SUMMARY"
-    printf '%-7s  %-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "-------" "------------------------------" \
-      "------------------------------------" "--------------------" "---------" "------------------------------" "-------"
+    printf "%-7s  $fmt" "PID" "CWD" "SESSION ID" "BRANCH" "SRC" "KIND" "PROFILE" "FLAGS" "SUMMARY"
+    printf "%-7s  $fmt" "-------" "------------------------------" "------------------------------------" \
+      "--------------------" "---------" "----" "---------" "------------------------------" "-------"
   else
-    printf '%-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "CWD" "SESSION ID" "BRANCH" "SRC" "FLAGS" "SUMMARY"
-    printf '%-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "------------------------------" \
-      "------------------------------------" "--------------------" "---------" "------------------------------" "-------"
+    printf "$fmt" "CWD" "SESSION ID" "BRANCH" "SRC" "KIND" "PROFILE" "FLAGS" "SUMMARY"
+    printf "$fmt" "------------------------------" "------------------------------------" \
+      "--------------------" "---------" "----" "---------" "------------------------------" "-------"
   fi
-  while IFS='|' read -r pid cwd sid branch source flags summary; do
+  while IFS='|' read -r pid cwd sid branch source flags kind cfg tty summary; do
     [ -z "$pid" ] && continue
     short_cwd=$(printf '%s' "$cwd" | sed "s#^$HOME#~#")
+    prof=$(profile_label "$cfg")
+    [ "$kind" = "interactive" ] && kind="int"
+    [ ${#branch} -gt 20 ] && branch="${branch:0:19}…"
     if [ "$mode" = "live" ]; then
-      printf '%-7s  %-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "$pid" "$short_cwd" "$sid" "$branch" "$source" "$flags" "$summary"
+      printf "%-7s  $fmt" "$pid" "$short_cwd" "$sid" "$branch" "$source" "$kind" "$prof" "$flags" "$summary"
     else
-      printf '%-30s  %-36s  %-20s  %-9s  %-30s  %s\n' "$short_cwd" "$sid" "$branch" "$source" "$flags" "$summary"
+      printf "$fmt" "$short_cwd" "$sid" "$branch" "$source" "$kind" "$prof" "$flags" "$summary"
     fi
   done
 }
@@ -963,15 +1889,22 @@ cmd_hibernate() {
     collect_running | print_session_table live
     exit 0
   fi
-  local rows n
+  local rows n recs layoutf nbg
   rows=$(collect_running)
   if [ -z "$rows" ]; then
     info "No running sessions matched (scope=$FILTER_MODE). Snapshot not written."
     exit 0
   fi
   ensure_state_dirs
-  n=$(printf '%s\n' "$rows" | write_snapshot) || die "Failed to write snapshot."
-  info "Hibernated $n session(s) (scope=$FILTER_MODE) to $SNAPSHOT_FILE"
+  recs=$(mktemp "${TMPDIR:-/tmp}/ch_recs.XXXXXX")
+  layoutf=$(mktemp "${TMPDIR:-/tmp}/ch_layouts.XXXXXX")
+  printf '%s\n' "$rows" > "$recs"
+  capture_layouts "$recs" > "$layoutf" 2>>"$STATE_DIR/layout.log"
+  n=$(write_snapshot "$layoutf" < "$recs") || { rm -f "$recs" "$layoutf"; die "Failed to write snapshot."; }
+  nbg=$(awk -F'|' '$7=="bg"' "$recs" | grep -c . || true)
+  rm -f "$recs" "$layoutf"
+  info "Hibernated $n session(s) ($nbg background) (scope=$FILTER_MODE) to $SNAPSHOT_FILE"
+  if [ "$QUIET" != "1" ]; then layout_summary "$SNAPSHOT_FILE" | sed 's/^/  layout: /'; fi
   info "History kept in $HISTORY_DIR (last $HISTORY_KEEP)."
 }
 
@@ -981,7 +1914,7 @@ cmd_list() {
     exit 0
   fi
   local snap
-  snap=$(snapshot_for_read)
+  snap=$(select_snapshot)
   [ -n "$snap" ] || die "No snapshot file at $SNAPSHOT_FILE. Run 'hibernate' first."
   python3 - "$snap" <<'PY'
 import json, sys
@@ -995,28 +1928,35 @@ print("snapshot_at: %s   scope: %s   trigger: %s   count: %s" % (
     doc.get("snapshot_at", "?"), doc.get("scope", "?"),
     doc.get("trigger", "manual"), doc.get("count", len(doc.get("sessions", [])))))
 PY
+  layout_summary "$snap" | sed 's/^/layout: /'
   # Render sessions via the shared table (pid column omitted).
   python3 - "$snap" <<'PY' | print_session_table snapshot
 import json, sys
 with open(sys.argv[1]) as fh:
     doc = json.load(fh)
 for s in doc.get("sessions", []):
-    sys.stdout.write("%s|%s|%s|%s|%s|%s|%s\n" % (
+    sys.stdout.write("%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" % (
         s.get("pid", "-"), s.get("cwd", ""), s.get("session_id", ""),
         s.get("branch", ""), s.get("source", ""),
-        " ".join(s.get("flags", []) or []),
+        " ".join(s.get("flags", []) or []), s.get("kind", "interactive"),
+        s.get("config_dir", ""), s.get("tty", ""),
         (s.get("summary", "") or "").replace("|", "/")))
 PY
 }
 
-WAKE_RECFILE=""
+WAKE_TMPFILES=""
 cmd_wake() {
-  local recfile
+  if [ -n "$WAKE_PROFILE" ] && ! command -v claude-as >/dev/null 2>&1; then
+    die "--profile needs claude-as on PATH (github.com/SteveVitali/claude-as)."
+  fi
+  local recfile bgfile
   recfile=$(mktemp "${TMPDIR:-/tmp}/ch_wake.XXXXXX")
-  WAKE_RECFILE="$recfile"
-  # shellcheck disable=SC2064
-  trap 'rm -f "$WAKE_RECFILE"' EXIT
+  bgfile=$(mktemp "${TMPDIR:-/tmp}/ch_wakebg.XXXXXX")
+  WAKE_TMPFILES="$recfile $bgfile"
+  # shellcheck disable=SC2064,SC2086
+  trap 'rm -f $WAKE_TMPFILES' EXIT
 
+  local snap="" pid cwd sid branch source flags kind cfg tty summary
   if [ "$LIVE" = "1" ]; then
     if [ "$DRY_RUN" = "0" ] && [ "$FORK" = "0" ]; then
       err "wake --live needs --dry-run (print resume commands) or --fork (open"
@@ -1024,14 +1964,18 @@ cmd_wake() {
       err "session id that is still live."
       exit 2
     fi
-    collect_running | while IFS='|' read -r pid cwd sid branch source flags summary; do
+    while IFS='|' read -r pid cwd sid branch source flags kind cfg tty summary; do
       [ -z "$pid" ] && continue
-      printf '%s\t%s\t%s\0' "$cwd" "$sid" "$flags"
-    done > "$recfile"
-    [ -s "$recfile" ] || { info "No running sessions matched (scope=$FILTER_MODE)."; exit 0; }
+      if [ "$kind" = "bg" ]; then
+        [ "$NO_BG" = "1" ] && continue
+        printf '%s\037%s\037%s\037%s\0' "$cwd" "$sid" "$flags" "$cfg" >> "$bgfile"
+      else
+        printf '%s\037%s\037%s\037%s\0' "$cwd" "$sid" "$flags" "$cfg" >> "$recfile"
+      fi
+    done < <(collect_running)
+    { [ -s "$recfile" ] || [ -s "$bgfile" ]; } || { info "No running sessions matched (scope=$FILTER_MODE)."; exit 0; }
   else
-    local snap
-    snap=$(snapshot_for_read)
+    snap=$(select_snapshot)
     [ -n "$snap" ] || die "No snapshot file at $SNAPSHOT_FILE. Run 'hibernate' first."
 
     # Duplicate-session guard: skip sessions that are still running (waking
@@ -1044,8 +1988,8 @@ cmd_wake() {
       FILTER_MODE="$saved_mode"
     fi
 
-    local cwd sid flags
-    while IFS="$TAB" read -r cwd sid flags; do
+    local nbg_skipped=0
+    while IFS="$US" read -r cwd sid flags kind cfg; do
       [ -z "$cwd" ] && continue
       if [ -n "$live_sids" ]; then
         case "
@@ -1058,22 +2002,46 @@ $sid
             continue ;;
         esac
       fi
-      printf '%s\t%s\t%s\0' "$cwd" "$sid" "$flags"
-    done < <(read_snapshot_records "$snap") > "$recfile"
-    [ -s "$recfile" ] || { info "No wakeable sessions in snapshot (all gone or already running?)."; exit 0; }
+      if [ "$kind" = "bg" ]; then
+        if [ "$NO_BG" = "1" ]; then nbg_skipped=$((nbg_skipped + 1)); continue; fi
+        printf '%s\037%s\037%s\037%s\0' "$cwd" "$sid" "$flags" "$cfg" >> "$bgfile"
+      else
+        printf '%s\037%s\037%s\037%s\0' "$cwd" "$sid" "$flags" "$cfg" >> "$recfile"
+      fi
+    done < <(read_snapshot_records "$snap")
+    [ "$nbg_skipped" -gt 0 ] && info "Skipping $nbg_skipped background session(s) (--no-bg)."
+    { [ -s "$recfile" ] || [ -s "$bgfile" ]; } || { info "No wakeable sessions in snapshot (all gone or already running?)."; exit 0; }
   fi
+
+  local use_layout=0
+  if [ -n "$snap" ] && [ "$NO_LAYOUT" = "0" ] && has_iterm_layout "$snap"; then use_layout=1; fi
 
   if [ "$DRY_RUN" = "1" ]; then
     launch_print "$recfile"
+    if [ -s "$bgfile" ]; then
+      while IFS="$US" read -r -d '' cwd sid flags cfg; do
+        printf '%s\n' "$(shell_cmd "$cwd" "$sid" "$flags" "$cfg" bg)"
+      done < "$bgfile"
+    fi
+    if [ "$use_layout" = "1" ]; then layout_summary "$snap" | sed 's/^/# layout: /'; fi
     exit 0
   fi
 
-  local launcher
-  launcher=$(resolve_launcher) || exit 1
-  if [ "$launcher" = "print" ]; then
-    err "No supported terminal launcher found. Showing commands instead:"
+  if [ -s "$recfile" ]; then
+    local launcher
+    launcher=$(resolve_launcher) || exit 1
+    if [ "$launcher" = "print" ]; then
+      err "No supported terminal launcher found. Showing commands instead:"
+    fi
+    if [ "$use_layout" = "1" ] && [ "$launcher" = "iterm2" ]; then
+      launch_iterm2_layout "$snap" "$recfile"
+    else
+      dispatch_launcher "$launcher" "$recfile"
+    fi
   fi
-  dispatch_launcher "$launcher" "$recfile"
+  [ -s "$bgfile" ] && launch_bg "$bgfile"
+  [ -n "$snap" ] && mark_woken "$snap"
+  return 0
 }
 
 # --- Hooks subsystem -----------------------------------------------------------
@@ -1241,6 +2209,19 @@ auto_mechanism() {
   fi
 }
 
+auto_path() {
+  # PATH for the scheduled job: the directories of the tools it needs (as
+  # found now), then the system defaults. launchd/systemd/cron start jobs
+  # with a minimal PATH that may lack python3 or claude.
+  local t d out=""
+  for t in python3 claude git lsof pgrep; do
+    d=$(command -v "$t" 2>/dev/null) || continue
+    d=$(dirname "$d")
+    case ":$out:" in *":$d:"*) ;; *) out="$out:$d" ;; esac
+  done
+  printf '%s:/usr/bin:/bin:/usr/sbin:/sbin' "${out#:}"
+}
+
 cmd_auto() {
   local mech script plist
   mech=$(auto_mechanism)
@@ -1282,6 +2263,7 @@ cmd_auto() {
     <key>CLAUDE_HIBERNATE_TRIGGER</key><string>auto</string>
     <key>CLAUDE_HIBERNATE_STATE_DIR</key><string>$STATE_DIR</string>
     <key>CLAUDE_CONFIG_DIR</key><string>$CLAUDE_DIR</string>
+    <key>PATH</key><string>$(auto_path)</string>
   </dict>
   <key>StandardOutPath</key><string>$STATE_DIR/auto.log</string>
   <key>StandardErrorPath</key><string>$STATE_DIR/auto.log</string>
@@ -1303,6 +2285,7 @@ Type=oneshot
 Environment=CLAUDE_HIBERNATE_TRIGGER=auto
 Environment=CLAUDE_HIBERNATE_STATE_DIR=$STATE_DIR
 Environment=CLAUDE_CONFIG_DIR=$CLAUDE_DIR
+Environment=PATH=$(auto_path)
 ExecStart=/bin/bash $script hibernate --all --quiet
 UNIT
           cat > "$SYSTEMD_DIR/claude-hibernate-auto.timer" <<UNIT
@@ -1380,6 +2363,50 @@ PY
   esac
 }
 
+# --- iTerm2 Python API runtime ----------------------------------------------------
+cmd_iterm() {
+  case "$SUBCMD" in
+    setup)
+      [ "$OS_NAME" = "Darwin" ] || die "iterm setup: iTerm2 is macOS-only."
+      mkdir -p "$DATA_DIR"
+      if [ ! -x "$ITERM_VENV/bin/python" ]; then
+        info "Creating venv at $ITERM_VENV ..."
+        python3 -m venv "$ITERM_VENV" >/dev/null 2>&1 \
+          || { command -v uv >/dev/null 2>&1 && uv venv -q "$ITERM_VENV"; } \
+          || die "Could not create a venv at $ITERM_VENV."
+      fi
+      info "Installing the iterm2 Python package ..."
+      "$ITERM_VENV/bin/python" -m pip install -q --upgrade iterm2 >/dev/null 2>&1 \
+        || { command -v uv >/dev/null 2>&1 && uv pip install -q --python "$ITERM_VENV/bin/python" --upgrade iterm2; } \
+        || die "Could not install the iterm2 package into $ITERM_VENV."
+      iterm_python >/dev/null || die "iterm2 module still not importable from $ITERM_VENV."
+      info "iTerm2 Python API runtime ready: $ITERM_VENV"
+      if [ "$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null)" != "1" ]; then
+        info "NOTE: enable iTerm2 > Settings > General > Magic > 'Enable Python API'."
+      fi
+      ;;
+    status)
+      local py api
+      if py=$(iterm_python); then info "python     : $py (iterm2 module ok)"; else info "python     : not set up (run: claude-hibernate iterm setup)"; fi
+      api=$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null || echo 0)
+      info "API server : $([ "$api" = "1" ] && echo enabled || echo 'disabled (iTerm2 > Settings > General > Magic)')"
+      if iterm_running; then info "iTerm2     : running"; else info "iTerm2     : not running"; fi
+      if [ -n "$py" ] && iterm_running; then
+        local out
+        if out=$(iterm_helper_py | "$py" - capture 2>&1); then
+          info "capture    : ok — $(printf '%s' "$out" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+def n(x): return sum(n(c) for c in x["children"]) if "children" in x else 1
+print("%d window(s), %d pane(s)" % (len(d["windows"]), sum(n(t["root"]) for w in d["windows"] for t in w["tabs"])))')"
+        else
+          info "capture    : FAILED — $(printf '%s' "$out" | tail -1)"
+        fi
+      fi
+      ;;
+    *) usage_err "iterm requires a subcommand: setup | status" ;;
+  esac
+}
+
 # --- Doctor ----------------------------------------------------------------------
 DOCTOR_FAILS=0
 doc_ok()   { printf 'ok    %s\n' "$*"; }
@@ -1407,6 +2434,17 @@ cmd_doctor() {
   # 3. config + projects dirs
   if [ -d "$CLAUDE_DIR" ]; then doc_ok "config dir $CLAUDE_DIR"; else doc_fail "config dir missing: $CLAUDE_DIR"; fi
   if [ -d "$PROJECTS_DIR" ]; then doc_ok "projects dir $PROJECTS_DIR"; else doc_fail "projects dir missing: $PROJECTS_DIR (has Claude Code ever run?)"; fi
+
+  # 3b. session registry + profile dirs
+  local cfgs nreg
+  cfgs=$(config_dirs | tr '\n' ' ')
+  doc_ok "config dirs scanned: $cfgs"
+  nreg=$(registry_scan 2>/dev/null | awk -F'|' '$3!=""' | grep -c . || true)
+  if [ "$nreg" -gt 0 ]; then
+    doc_ok "session registry: $nreg live session(s) tracked exactly by Claude Code"
+  else
+    doc_warn "no live sessions in any <config>/sessions/ registry — ids fall back to heuristics"
+  fi
 
   # 4. mangling round-trip for $PWD
   local mangled
@@ -1457,19 +2495,34 @@ cmd_doctor() {
     doc_warn "osascript not found — iTerm2/Terminal launchers unavailable"
   fi
 
+  # 8b. iTerm2 layout capture
+  if [ "$OS_NAME" = "Darwin" ] && launcher_available iterm2; then
+    if iterm_python >/dev/null; then
+      if [ "$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null)" = "1" ]; then
+        doc_ok "iTerm2 layout capture ready ($(iterm_python))"
+      else
+        doc_warn "iTerm2 Python API is disabled — enable iTerm2 > Settings > General > Magic > 'Enable Python API'"
+      fi
+    else
+      doc_warn "iTerm2 pane layouts are not captured — run: claude-hibernate iterm setup"
+    fi
+  fi
+
   # 9. hooks
   local settings
   settings=$(hooks_settings_file)
   if [ -f "$settings" ] && grep -q 'claude-hibernate' "$settings" 2>/dev/null; then
     prune_live_records
     doc_ok "hooks installed ($(live_record_count) live record(s))"
+  elif [ "${nreg:-0}" -gt 0 ]; then
+    doc_ok "hooks not needed (Claude Code's session registry gives exact ids)"
   else
     doc_warn "hooks not installed — session ids are heuristic (run: claude-hibernate hooks install)"
   fi
 
   # 10. snapshot
   local snap
-  snap=$(snapshot_for_read 2>/dev/null)
+  snap=$(select_snapshot 2>/dev/null)
   if [ -n "$snap" ]; then
     local age_days
     age_days=$(python3 - "$snap" <<'PY' 2>/dev/null
@@ -1509,6 +2562,7 @@ case "$CMD" in
   doctor)              cmd_doctor ;;
   hooks)               cmd_hooks ;;
   auto)                cmd_auto ;;
+  iterm)               cmd_iterm ;;
   version)             printf 'claude-hibernate %s\n' "$CLAUDE_HIBERNATE_VERSION" ;;
   _hook-session-start) hook_session_start ;;
   _hook-session-end)   hook_session_end ;;

@@ -21,8 +21,16 @@ setup_isolated_env() {
   export FAKE_CWD_TABLE="$TESTTMP/cwd.tsv"
   export FAKE_PPID_TABLE="$TESTTMP/ppid.tsv"
   export FAKE_CRONTAB="$TESTTMP/crontab.txt"
+  export FAKE_PSTTY_TABLE="$TESTTMP/pstty.txt"
+  export FAKE_TTY_TABLE="$TESTTMP/tty.tsv"
+  # Never touch the real iTerm2 / layout runtime from tests; layout tests opt
+  # back in with a capture fixture.
+  export CLAUDE_HIBERNATE_NO_LAYOUT=1
+  export CLAUDE_HIBERNATE_DATA_DIR="$TESTTMP/data"
+  export CLAUDE_HIBERNATE_BOOT_ID="boot-test-1"
   unset CLAUDE_HIBERNATE_FILE CLAUDE_HIBERNATE_LAUNCHER CLAUDE_HIBERNATE_TRIGGER
   unset CLAUDE_HIBERNATE_OSA_CMD FAKE_PPID_DEFAULT FAKE_SYSTEMCTL_ABSENT TMUX
+  unset CLAUDE_HIBERNATE_ITERM_PYTHON CLAUDE_HIBERNATE_ITERM_CAPTURE_FIXTURE CLAUDE_HIBERNATE_CONFIG_DIRS
 
   mkdir -p "$CLAUDE_CONFIG_DIR/projects" "$TESTTMP/launchd" "$TESTTMP/systemd" "$TESTTMP/xdg"
   : > "$FAKE_PS_TABLE"
@@ -41,7 +49,18 @@ teardown_isolated_env() {
 }
 
 mangle() {
-  python3 -c 'import sys; print("".join(c if c.isalnum() else "-" for c in sys.argv[1]))' "$1"
+  python3 -c 'import sys; print("".join(c if (c.isascii() and c.isalnum()) else "-" * (2 if ord(c) > 0xFFFF else 1) for c in sys.argv[1]))' "$1"
+}
+
+# add_registry <config-dir> <pid> <sid> <cwd> [kind] [entrypoint] [name]
+# — write a Claude Code session-registry record (<config>/sessions/<pid>.json).
+add_registry() {
+  mkdir -p "$1/sessions"
+  python3 -c 'import json, sys
+cfg, pid, sid, cwd, kind, ep, name = sys.argv[1:8]
+json.dump({"pid": int(pid), "sessionId": sid, "cwd": cwd, "kind": kind,
+           "entrypoint": ep, "name": name}, open("%s/sessions/%s.json" % (cfg, pid), "w"))' \
+    "$1" "$2" "$3" "$4" "${5:-interactive}" "${6:-cli}" "${7:-}"
 }
 
 # add_proc <pid> <comm> <args> <cwd> — register a fake process.

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# claude-as shim: records the invocation.
+echo "claude-as $*" >> "${SHIM_LOG:-/dev/null}"
+exit 0

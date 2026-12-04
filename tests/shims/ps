@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # ps shim for tests. Serves exactly the call shapes claude-hibernate.sh uses,
 # backed by FAKE_PS_TABLE (TSV: pid<TAB>comm<TAB>args) and FAKE_PPID_TABLE
-# (TSV: pid<TAB>ppid; unknown pids get FAKE_PPID_DEFAULT, default 1).
+# (TSV: pid<TAB>ppid; unknown pids get FAKE_PPID_DEFAULT, default 1),
+# FAKE_TTY_TABLE (TSV: pid<TAB>tty) and FAKE_PSTTY_TABLE (raw
+# "pid ppid tty stat args" lines). Unknown call shapes exit 1.
 argstr="$*"
 table="${FAKE_PS_TABLE:-}"
 case "$argstr" in
@@ -16,6 +18,16 @@ case "$argstr" in
     ;;
   "-p "*" -ww -o comm=")
     [ -f "$table" ] && awk -F'\t' -v p="$2" '$1==p{print $2}' "$table"
+    ;;
+  "-axww -o pid=,ppid=,tty=,stat=,args=")
+    # Raw lines from FAKE_PSTTY_TABLE (layout pane annotation).
+    [ -n "${FAKE_PSTTY_TABLE:-}" ] && [ -f "$FAKE_PSTTY_TABLE" ] && cat "$FAKE_PSTTY_TABLE"
+    ;;
+  "-ax -o pid=,tty=")
+    [ -n "${FAKE_TTY_TABLE:-}" ] && [ -f "$FAKE_TTY_TABLE" ] && awk -F'\t' '{print $1" "$2}' "$FAKE_TTY_TABLE"
+    ;;
+  "-p "*" -o tty=")
+    [ -n "${FAKE_TTY_TABLE:-}" ] && [ -f "$FAKE_TTY_TABLE" ] && awk -F'\t' -v p="$2" '$1==p{print $2}' "$FAKE_TTY_TABLE"
     ;;
   "-o ppid= -p "*)
     pid="$4"

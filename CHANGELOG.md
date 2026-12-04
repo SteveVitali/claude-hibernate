@@ -1,5 +1,82 @@
 # Changelog
 
+## 1.1.0 — 2026-12-04
+
+Brings detection up to date with Claude Code 2.1.33x, and restores your exact
+terminal layout.
+
+### Added
+
+- **Exact detection from Claude Code's session registry.** Claude Code now
+  keeps `<config>/sessions/<pid>.json` for every running session (pid,
+  *current* session id, cwd, kind, name). That is the primary source now. It
+  needs no hooks or heuristics, is validated against pid reuse, and is ~3x
+  faster. The process heuristics remain as a fallback for older versions.
+- **Multiple config dirs / accounts.** Sibling profile dirs of
+  `$CLAUDE_CONFIG_DIR` (`~/.claude-<name>`, as created by `claude-as` and
+  similar wrappers) are scanned automatically; add more with
+  `CLAUDE_HIBERNATE_CONFIG_DIRS`. Each session wakes under the account it was
+  running under. Sessions from a [claude-as](https://github.com/SteveVitali/claude-as)
+  profile wake *through* claude-as (`claude-as <profile> --resume <id>`), so
+  they get its shared-`projects/` permission hook and `CLAUDE_AS_PROFILE`.
+  Other non-default dirs get `CLAUDE_CONFIG_DIR=…`. `wake --profile <name>`
+  moves every session onto one profile (e.g. when an account is
+  rate-limited).
+- **Background sessions.** `claude --bg` / agent-view sessions (`kind: bg`)
+  are captured and restarted with `claude --bg --resume <id>` (same id).
+  `wake --no-bg` skips them.
+- **iTerm2 layout capture & restore.** `hibernate --all` records every iTerm2
+  window: frame, full-screen state, tabs, and the exact split tree with each
+  pane's size, profile and font. Each pane is tied to the session running in
+  it (by tty). `wake` rebuilds the same windows and resumes each session in
+  its own pane. Panes that ran something else get their cwd back, with their
+  previous command *typed but not run*. Sessions that had no pane in the
+  layout open in a grid window as before. Exact capture/restore uses iTerm2's
+  Python API (`claude-hibernate iterm setup` installs a private venv). Without
+  it, an existing layout is rebuilt via AppleScript (same tree, default
+  sizes). `--no-layout` opts out. If a capture fails (iTerm2 busy, runtime
+  missing), the previous layout from the same boot is carried forward
+  (marked `stale`) instead of being dropped.
+- **Reboot-safe snapshots.** Snapshots record a `boot_id`. The first snapshot
+  written after a reboot first preserves the previous one as
+  `prev-boot.json`, so an auto-snapshot right after an unplanned restart can
+  never clobber the sessions you had. `wake` prefers that previous-boot
+  snapshot until it has been woken; `--from current|prev-boot|PATH` picks
+  explicitly.
+- `iterm setup|status` command; `doctor` checks for the registry, scanned
+  config dirs and iTerm2 layout capture; `CLAUDE_HIBERNATE_CLAUDE_CMD` to wake
+  through a wrapper command; the `list` table shows KIND and PROFILE columns
+  plus a layout summary.
+- More replayable flags: `--chrome`, `--no-chrome`, `--effort`, `--agent`,
+  `--mcp-config`, `--strict-mcp-config`,
+  `--allow-dangerously-skip-permissions`.
+
+### Fixed
+
+- Sessions launched with `--fork-session` were recorded under their *parent*
+  id (`--resume <uuid>` was trusted even though the fork runs on a new id).
+  `--session-id <uuid>` is now honored.
+- Directories with non-ASCII names (e.g. `~/Rhēma`) never matched their
+  project dir. Claude Code mangles per UTF-16 code unit to ASCII; the old
+  `isalnum()` kept `ē`.
+- Resume commands for non-ASCII paths were corrupted: bash 3.2's `printf %q`
+  mangles multibyte characters. Commands are now built with plain
+  single-quote quoting.
+- Headless `claude -p` runs (e.g. orchestrator children) and the
+  Claude-in-Chrome native host (`--chrome-native-host`) were captured as
+  sessions.
+- Daemon-injected inline `--settings {json}` is no longer replayed.
+- Scheduled snapshots now run with a PATH containing `python3`/`claude`
+  (launchd/systemd/cron start jobs with a minimal PATH).
+
+### Changed
+
+- Snapshot schema 3 (adds `boot_id`, per-session `kind`, `config_dir`, `tty`,
+  and `layouts`). Schemas 1 and 2 are still read.
+- Sessions found via the registry are captured even when they are an ancestor
+  of the `hibernate` process, so running "hibernate" from inside a Claude
+  session includes that session.
+
 ## 1.0.0 — 2026-07-16
 
 First stable release. Complete rewrite of the v0 prototype.
