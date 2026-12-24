@@ -73,8 +73,8 @@ claude-hibernate hibernate --all       # capture every session on the machine
 claude-hibernate hibernate             # ... or just this repo's worktrees
 claude-hibernate hibernate --dry-run   # preview the table; writes nothing
 
-# --- After reboot ---
-claude-hibernate list                  # see what's in the snapshot
+# --- After reboot (or a crash) ---
+claude-hibernate list                  # which snapshot wake will use, and why
 claude-hibernate wake --dry-run        # print the resume commands first
 claude-hibernate wake                  # reopen + resume everything
 
@@ -102,8 +102,9 @@ Wake flags: `--dry-run` (print commands), `--fork` (resume with
 `--fork-session`, fresh ids), `--live` (source running sessions instead of the
 snapshot), `--launcher <name>` (force a terminal backend), `--no-layout`
 (plain grid instead of the captured layout), `--no-bg` (leave background
-sessions stopped), `--from current|prev-boot|PATH` (which snapshot), `--profile <name>` (resume
-everything under one claude-as profile), `--quiet`.
+sessions stopped), `--from current|pre-drop|prev-boot|PATH` (which snapshot;
+[default](#auto-snapshot)), `--profile <name>` (resume everything under one
+claude-as profile), `--quiet`.
 
 ## How detection works
 
@@ -219,12 +220,34 @@ Installs a launchd agent (macOS), systemd user timer, or crontab entry
 keep 10 timestamped generations in `history/`, so even an unplanned power
 loss costs you at most the last interval.
 
-Snapshots are reboot-aware. Each records the boot it was taken in, and the
-first snapshot written after a reboot first saves the previous one as
-`prev-boot.json`. So an auto-snapshot that runs after an unexpected restart,
-before you've woken anything, can't overwrite your pre-restart sessions.
-`wake` (and `list`) use that previous-boot snapshot until it has been woken;
-`--from current` overrides.
+Snapshots are crash- and reboot-aware. Before a snapshot replaces
+`snapshot.json`, the old one is saved when the new capture shows that its
+sessions died:
+
+- as `prev-boot.json` when it was taken in an earlier boot (an unplanned
+  restart);
+- as `pre-drop.json` when, in the same boot, at least half of its sessions
+  (and at least two) are gone (a crash or a memory event). If sessions die in
+  waves, the snapshot from before the first wave is kept until it is woken.
+
+So an auto-snapshot that runs after your sessions died can't overwrite them.
+
+`wake` uses the **newest** snapshot by default. Only when every session in
+it is still running (so it was taken after the others died) does it fall back
+to the newer of `pre-drop.json` and `prev-boot.json` that still has sessions
+to wake. A fallback is used once: after you wake it, or any newer snapshot,
+the newest snapshot is used again. `list` and `wake --dry-run` show which
+snapshot was chosen and why, followed by the newest alternatives (time,
+session count, how many would wake, path). When the snapshot wake uses is
+more than 30 minutes older than the newest one, it prints a warning with both
+times and counts. `--from current|pre-drop|prev-boot|PATH` picks one
+explicitly.
+
+A boot is identified by macOS's `kern.bootsessionuuid` (Linux:
+`/proc/sys/kernel/random/boot_id`). Version 1.1 recorded `kern.boottime`
+seconds instead. That value shifts by a second or so within one boot when
+macOS corrects the clock, so v1.1 snapshots count as the same boot when they
+are within 120 s of the current boot time.
 
 ## State layout
 
@@ -232,6 +255,7 @@ before you've woken anything, can't overwrite your pre-restart sessions.
 ${XDG_STATE_HOME:-~/.local/state}/claude-hibernate/
 ├── snapshot.json    # current snapshot (schema 3, atomic writes)
 ├── prev-boot.json   # last snapshot of the previous boot (see Auto-snapshot)
+├── pre-drop.json    # last snapshot before most sessions died in this boot
 ├── woken.json       # which snapshot was last woken
 ├── history/         # last 10 timestamped snapshots
 └── live/            # hook-maintained per-pid session records (optional)
@@ -336,7 +360,7 @@ rm -rf ~/.local/state/claude-hibernate         # snapshots + history
 
 ```bash
 shellcheck -x scripts/claude-hibernate.sh   # lint
-bats tests/                                 # 58 tests, fully isolated
+bats tests/                                 # 65 tests, fully isolated
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/SPEC.md](docs/SPEC.md) for

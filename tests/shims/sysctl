@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# sysctl shim for tests: serves the macOS boot-identity keys from
+# FAKE_SYSCTL_BOOTSESSIONUUID and FAKE_SYSCTL_BOOTTIME (seconds; printed in
+# kern.boottime's "{ sec = N, usec = U } <date>" format). Unset or unknown
+# keys exit 1, like a key the kernel doesn't have (so tests never read the
+# real boot identity; most tests pin it with CLAUDE_HIBERNATE_BOOT_ID).
+case "$*" in
+  "-n kern.bootsessionuuid")
+    [ -n "${FAKE_SYSCTL_BOOTSESSIONUUID:-}" ] || exit 1
+    printf '%s\n' "$FAKE_SYSCTL_BOOTSESSIONUUID"
+    ;;
+  "-n kern.boottime")
+    [ -n "${FAKE_SYSCTL_BOOTTIME:-}" ] || exit 1
+    printf '{ sec = %s, usec = 123456 } Fri Jan 15 08:00:00 2027\n' "$FAKE_SYSCTL_BOOTTIME"
+    ;;
+  *) exit 1 ;;
+esac
