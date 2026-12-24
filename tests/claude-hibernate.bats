@@ -10,6 +10,10 @@ UUID1="11111111-1111-1111-1111-111111111111"
 UUID2="22222222-2222-2222-2222-222222222222"
 UUID3="33333333-3333-3333-3333-333333333333"
 UUID4="44444444-4444-4444-4444-444444444444"
+UUID5="55555555-5555-5555-5555-555555555555"
+# Fake macOS kern.bootsessionuuid values (see tests/shims/sysctl).
+BOOTA="AAAAAAAA-0000-4000-8000-000000000001"
+BOOTB="BBBBBBBB-0000-4000-8000-000000000002"
 
 # --- CLI basics (T29) ---------------------------------------------------------
 
@@ -818,6 +822,11 @@ json.dump({'schema': 3, 'snapshot_at': '2026-12-01T00:00:00-05:00', 'boot_id': '
   [[ "$output" == *"snapshot from before the last reboot"* ]]
   [[ "$output" == *"claude --resume $UUID1"* ]]
   [[ "$output" != *"$UUID2"* ]]
+  # It is much older than the newest snapshot, so wake says so loudly.
+  [[ "$output" == *"WARNING: waking an OLDER snapshot"* ]]
+  [[ "$output" == *"using : prev-boot.json"*"1 session, 1 to wake"* ]]
+  [[ "$output" == *"newest: snapshot.json"*"1 session, 0 to wake"* ]]
+  [[ "$output" == *"claude-hibernate wake --from current"* ]]
   run "$CH_SCRIPT" wake --dry-run --from current
   [[ "$output" == *"claude --resume $UUID2"* ]]
   # Waking the prev-boot snapshot marks it; afterwards wake uses the current one.
@@ -830,6 +839,175 @@ json.dump({'schema': 3, 'snapshot_at': '2026-12-01T00:00:00-05:00', 'boot_id': '
   "$CH_SCRIPT" hibernate --all --quiet
   run python3 -c "import json; print(json.load(open('$CLAUDE_HIBERNATE_STATE_DIR/prev-boot.json'))['boot_id'])"
   [ "$output" = "boot-OLD" ]
+}
+
+@test "I1: same boot, kern.boottime 1 s apart (v1.1 ids): wake uses the newest snapshot, not prev-boot.json" {
+  # v1.1 used kern.boottime seconds as the boot id. macOS shifts that value
+  # when it corrects the clock, so one boot's snapshots carried two ids, and
+  # an old same-boot snapshot was saved as prev-boot.json. After a crash with
+  # no reboot, wake then resumed it instead of the newest snapshot.
+  unset CLAUDE_HIBERNATE_BOOT_ID
+  export FAKE_SYSCTL_BOOTSESSIONUUID="$BOOTA" FAKE_SYSCTL_BOOTTIME=1800000001
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" old="$TESTTMP/old" a="$TESTTMP/a" b="$TESTTMP/b"
+  mkdir -p "$old" "$a" "$b"
+  write_snap3 "$st/prev-boot.json" "$(iso_ago 432000)" 1800000000 "" "$UUID1=$old=111"
+  write_snap3 "$st/history/snapshot_20000101T000000Z.json" "$(iso_ago 900)" 1800000001 "" "$UUID2=$a=222"
+  write_snap3 "$st/snapshot.json" "$(iso_ago 180)" 1800000001 "" "$UUID2=$a=222" "$UUID3=$b=333"
+  printf '{"snapshot_at": "%s", "boot_id": "1800000001"}\n' "$(iso_ago 864000)" > "$st/woken.json"
+  # Every session died; nothing was snapshotted since.
+  run "$CH_SCRIPT" wake --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"claude --resume $UUID2"* ]]
+  [[ "$output" == *"claude --resume $UUID3"* ]]
+  [[ "$output" != *"$UUID1"* ]]
+  [[ "$output" != *"WARNING"* ]]
+  [[ "$output" == *"# Using snapshot.json"*"the newest snapshot; 2 of its 2 sessions are not running"* ]]
+  run "$CH_SCRIPT" list
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Using snapshot.json"* ]]
+  [[ "$output" == *"prev-boot"*"(same boot)"* ]]
+  [[ "$output" == *"history"*"snapshot_20000101T000000Z.json"* ]]
+  # The next snapshot (boottime jittered again) is the same boot too:
+  # prev-boot.json is left alone, and the stable id is now recorded.
+  export FAKE_SYSCTL_BOOTTIME=1800000002
+  start_real_proc "$a"
+  add_registry "$CLAUDE_CONFIG_DIR" "$REAL_PROC_PID" "$UUID2" "$a"
+  "$CH_SCRIPT" hibernate --all --quiet
+  [ "$(snap_field "$st/prev-boot.json" 'd["boot_id"]')" = "1800000000" ]
+  [ "$(snap_field "$st/snapshot.json" 'd["boot_id"], d["boot_time"]')" = "('$BOOTA', 1800000002)" ]
+  [ ! -f "$st/pre-drop.json" ]
+}
+
+@test "B2: genuine reboot across the upgrade: a v1.1 (seconds-only) snapshot from an earlier boot is preserved and preferred" {
+  unset CLAUDE_HIBERNATE_BOOT_ID
+  export FAKE_SYSCTL_BOOTSESSIONUUID="$BOOTB" FAKE_SYSCTL_BOOTTIME=1800000001
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" old="$TESTTMP/old" new="$TESTTMP/new"
+  mkdir -p "$old" "$new"
+  write_snap3 "$st/snapshot.json" "$(iso_ago 7200)" 1799000000 "" "$UUID1=$old=4242"
+  # After the reboot one new session runs, and the auto-snapshot catches it.
+  start_real_proc "$new"
+  add_registry "$CLAUDE_CONFIG_DIR" "$REAL_PROC_PID" "$UUID2" "$new"
+  CLAUDE_HIBERNATE_TRIGGER=auto "$CH_SCRIPT" hibernate --all --quiet
+  [ "$(snap_field "$st/prev-boot.json" 'd["boot_id"]')" = "1799000000" ]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+  [[ "$output" != *"$UUID2"* ]]
+  [[ "$output" == *"# Using prev-boot.json"*"snapshot from before the last reboot"* ]]
+  [[ "$output" == *"WARNING: waking an OLDER snapshot, 2h 0m older than the newest one."* ]]
+  run "$CH_SCRIPT" list
+  [[ "$output" == *"* prev-boot"*"(earlier boot)"* ]]
+}
+
+@test "B3: when both snapshots have a stable boot id, the id decides, whatever kern.boottime says" {
+  unset CLAUDE_HIBERNATE_BOOT_ID
+  export FAKE_SYSCTL_BOOTSESSIONUUID="$BOOTB" FAKE_SYSCTL_BOOTTIME=1800000001
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" a="$TESTTMP/a" new="$TESTTMP/new"
+  mkdir -p "$a" "$new"
+  start_real_proc "$new"
+  add_registry "$CLAUDE_CONFIG_DIR" "$REAL_PROC_PID" "$UUID2" "$new"
+  # Same boottime seconds, different boot id: a reboot.
+  write_snap3 "$st/snapshot.json" "$(iso_ago 600)" "$BOOTA" 1800000001 "$UUID1=$a"
+  "$CH_SCRIPT" hibernate --all --quiet
+  [ "$(snap_field "$st/prev-boot.json" 'd["boot_id"]')" = "$BOOTA" ]
+  # Same boot id, boottime an hour off (a big clock step): the same boot.
+  rm "$st/prev-boot.json"
+  write_snap3 "$st/snapshot.json" "$(iso_ago 600)" "$BOOTB" 1799996401 "$UUID1=$a"
+  "$CH_SCRIPT" hibernate --all --quiet
+  [ ! -f "$st/prev-boot.json" ]
+}
+
+@test "B4: v1.1 seconds-only boot ids match the current boot within 120 s; further apart is a reboot" {
+  unset CLAUDE_HIBERNATE_BOOT_ID
+  export FAKE_SYSCTL_BOOTSESSIONUUID="$BOOTB" FAKE_SYSCTL_BOOTTIME=1800000001
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" a="$TESTTMP/a" secs
+  mkdir -p "$a"
+  start_real_proc "$a"
+  add_registry "$CLAUDE_CONFIG_DIR" "$REAL_PROC_PID" "$UUID1" "$a"
+  for secs in 1800000121 1799999881; do
+    write_snap3 "$st/snapshot.json" "$(iso_ago 600)" "$secs" "" "$UUID1=$a"
+    "$CH_SCRIPT" hibernate --all --quiet
+    [ ! -f "$st/prev-boot.json" ]
+  done
+  write_snap3 "$st/snapshot.json" "$(iso_ago 600)" 1799999880 "" "$UUID1=$a"
+  "$CH_SCRIPT" hibernate --all --quiet
+  [ "$(snap_field "$st/prev-boot.json" 'd["boot_id"]')" = "1799999880" ]
+}
+
+@test "C2: after a crash without a reboot, wake never picks an older unwoken prev-boot.json; a note names it" {
+  # A genuine earlier reboot was never woken (sessions were reopened by
+  # hand). Days later everything crashes, with no reboot. v1.1 would still
+  # prefer the stale prev-boot.json.
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" old="$TESTTMP/old" a="$TESTTMP/a"
+  mkdir -p "$old" "$a"
+  write_snap3 "$st/prev-boot.json" "$(iso_ago 259200)" boot-OLD "" "$UUID1=$old"
+  write_snap3 "$st/snapshot.json" "$(iso_ago 120)" boot-test-1 "" "$UUID2=$a=4242"
+  run "$CH_SCRIPT" wake --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"claude --resume $UUID2"* ]]
+  [[ "$output" != *"claude --resume $UUID1"* ]]
+  [[ "$output" == *"Note: prev-boot.json"*"has not been woken"*"--from prev-boot"* ]]
+  run "$CH_SCRIPT" wake --dry-run --from prev-boot
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+}
+
+@test "D1: a same-boot snapshot that lost most sessions saves pre-drop.json; wake prefers it while the rest run" {
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" a="$TESTTMP/a" b="$TESTTMP/b" c="$TESTTMP/c" n="$TESTTMP/n"
+  mkdir -p "$a" "$b" "$c" "$n"
+  write_snap3 "$st/snapshot.json" "$(iso_ago 300)" boot-test-1 "" "$UUID1=$a=101" "$UUID2=$b=102" "$UUID3=$c=103"
+  # A memory event kills all three; a new session starts; the auto-snapshot runs.
+  start_real_proc "$n"
+  add_registry "$CLAUDE_CONFIG_DIR" "$REAL_PROC_PID" "$UUID4" "$n"
+  run env CLAUDE_HIBERNATE_TRIGGER=auto "$CH_SCRIPT" hibernate --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"3 of the previous snapshot's 3 sessions are gone; saved it as $st/pre-drop.json"* ]]
+  [ "$(snap_field "$st/pre-drop.json" 'd["count"]')" = "3" ]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+  [[ "$output" == *"claude --resume $UUID3"* ]]
+  [[ "$output" != *"$UUID4"* ]]
+  [[ "$output" == *"Note: waking pre-drop.json, 5m older than the newest snapshot, snapshot.json"*"--from current"* ]]
+  run "$CH_SCRIPT" list
+  [[ "$output" == *"Using pre-drop.json"*"the last snapshot before 3 of its 3 sessions disappeared"* ]]
+  run "$CH_SCRIPT" wake --dry-run --from current
+  [[ "$output" == *"claude --resume $UUID4"* ]]
+  # Waking it uses it up: afterwards wake goes back to the newest snapshot.
+  CLAUDE_HIBERNATE_LAUNCHER=print run "$CH_SCRIPT" wake
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"# Using snapshot.json"* ]]
+  [[ "$output" == *"claude --resume $UUID4"* ]]
+  [[ "$output" != *"$UUID1"* ]]
+}
+
+@test "D2: sessions dying in waves keep the pre-drop.json from before the first wave; a manual narrower hibernate is no drop" {
+  local st="$CLAUDE_HIBERNATE_STATE_DIR" i p1 p2 p3 p4 base
+  base=$(cd "$TESTTMP" && pwd)   # as $PWD spells it (a TMPDIR ending in / gives //)
+  for i in 1 2 3 4; do mkdir -p "$base/w$i"; done
+  mkdir -p "$base/n"
+  start_real_proc "$base/w1"; p1=$REAL_PROC_PID; add_registry "$CLAUDE_CONFIG_DIR" "$p1" "$UUID1" "$base/w1"
+  start_real_proc "$base/w2"; p2=$REAL_PROC_PID; add_registry "$CLAUDE_CONFIG_DIR" "$p2" "$UUID2" "$base/w2"
+  start_real_proc "$base/w3"; p3=$REAL_PROC_PID; add_registry "$CLAUDE_CONFIG_DIR" "$p3" "$UUID3" "$base/w3"
+  start_real_proc "$base/w4"; p4=$REAL_PROC_PID; add_registry "$CLAUDE_CONFIG_DIR" "$p4" "$UUID4" "$base/w4"
+  "$CH_SCRIPT" hibernate --all --quiet
+  # A narrower manual capture (different scope) is not a drop.
+  (cd "$base/w1" && "$CH_SCRIPT" hibernate --here --quiet)
+  [ "$(snap_field "$st/snapshot.json" 'd["scope"], d["count"]')" = "('here', 1)" ]
+  [ ! -f "$st/pre-drop.json" ]
+  "$CH_SCRIPT" hibernate --all --quiet
+  # Wave 1: two sessions die (Claude Code drops their registry records).
+  rm "$CLAUDE_CONFIG_DIR/sessions/$p3.json" "$CLAUDE_CONFIG_DIR/sessions/$p4.json"
+  "$CH_SCRIPT" hibernate --all --quiet
+  [ "$(snap_field "$st/pre-drop.json" 'd["count"]')" = "4" ]
+  # Wave 2: the other two die and a new session starts.
+  rm "$CLAUDE_CONFIG_DIR/sessions/$p1.json" "$CLAUDE_CONFIG_DIR/sessions/$p2.json"
+  start_real_proc "$base/n"
+  add_registry "$CLAUDE_CONFIG_DIR" "$REAL_PROC_PID" "$UUID5" "$base/n"
+  "$CH_SCRIPT" hibernate --all --quiet
+  [ "$(snap_field "$st/pre-drop.json" 'd["count"]')" = "4" ]
+  run "$CH_SCRIPT" wake --dry-run
+  [[ "$output" == *"claude --resume $UUID1"* ]]
+  [[ "$output" == *"claude --resume $UUID4"* ]]
+  [[ "$output" != *"$UUID5"* ]]
 }
 
 @test "L5: a failed layout capture keeps the previous layout (same boot), marked stale" {

@@ -31,6 +31,7 @@ setup_isolated_env() {
   unset CLAUDE_HIBERNATE_FILE CLAUDE_HIBERNATE_LAUNCHER CLAUDE_HIBERNATE_TRIGGER
   unset CLAUDE_HIBERNATE_OSA_CMD FAKE_PPID_DEFAULT FAKE_SYSTEMCTL_ABSENT TMUX
   unset CLAUDE_HIBERNATE_ITERM_PYTHON CLAUDE_HIBERNATE_ITERM_CAPTURE_FIXTURE CLAUDE_HIBERNATE_CONFIG_DIRS
+  unset FAKE_SYSCTL_BOOTSESSIONUUID FAKE_SYSCTL_BOOTTIME
 
   mkdir -p "$CLAUDE_CONFIG_DIR/projects" "$TESTTMP/launchd" "$TESTTMP/systemd" "$TESTTMP/xdg"
   : > "$FAKE_PS_TABLE"
@@ -127,4 +128,37 @@ session_json() {
 print(json.dumps({"session_id": sys.argv[2], "cwd": sys.argv[1], "branch": "main",
                   "summary": "s", "flags": sys.argv[3].split() if len(sys.argv) > 3 else [],
                   "source": "heuristic"}), end="")' "$1" "$2" ${3:+"$3"}
+}
+
+# iso_ago <seconds> — local ISO-8601 timestamp that many seconds ago.
+iso_ago() {
+  python3 -c 'import datetime, sys
+print((datetime.datetime.now().astimezone() - datetime.timedelta(seconds=int(sys.argv[1]))).isoformat(timespec="seconds"))' "$1"
+}
+
+# write_snap3 <file> <snapshot_at> <boot_id> <boot_time> <sid>=<cwd>[=<pid>]...
+# — a schema-3 snapshot. Pass boot_time "" to omit it, as v1.1 did (v1.1
+# stored macOS kern.boottime seconds as boot_id).
+write_snap3() {
+  python3 -c 'import json, os, sys
+f, at, bid, bt = sys.argv[1:5]
+ss = []
+for spec in sys.argv[5:]:
+    p = spec.split("=")
+    s = {"session_id": p[0], "cwd": p[1], "branch": "", "summary": "", "flags": [],
+         "source": "registry", "kind": "interactive"}
+    if len(p) > 2:
+        s["pid"] = int(p[2])
+    ss.append(s)
+doc = {"schema": 3, "tool_version": "test", "snapshot_at": at, "boot_id": bid}
+if bt:
+    doc["boot_time"] = int(bt)
+doc.update({"scope": "all", "trigger": "auto", "count": len(ss), "sessions": ss})
+os.makedirs(os.path.dirname(f) or ".", exist_ok=True)
+json.dump(doc, open(f, "w"))' "$@"
+}
+
+# snap_field <file> <python-expr over d> — print a value from a snapshot.
+snap_field() {
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
 }
