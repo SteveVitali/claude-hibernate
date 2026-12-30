@@ -753,7 +753,9 @@ or missed about half of them.
 ### 10.2 Record & schema changes
 - `collect_running` record: `pid|cwd|sid|branch|source|flags|kind|config_dir|tty|summary`.
 - Snapshot schema 3 adds `boot_id`, per-session `kind`, `config_dir` and
-  `tty`, and an optional top-level `layouts`.
+  `tty`, and an optional top-level `layouts`. After v1.1, an optional
+  `boot_time` too (§10.5). State also holds `prev-boot.json`,
+  `pre-drop.json` and `woken.json`.
 - Wake records use the ASCII unit separator (`\x1f`), because a tab-IFS
   `read` collapses empty fields. Shell quoting uses POSIX single quotes
   (`shq`): bash 3.2's `printf %q` corrupts multibyte characters.
@@ -795,14 +797,58 @@ NODE := {"split": "vertical"|"horizontal", "children": [NODE...]}        (vertic
 timeout, with output logged to `wake-bg.log`. `--no-bg` skips them. The
 target directory must be trusted by Claude Code.
 
-### 10.5 Reboot safety
-`write_snapshot` copies an existing `snapshot.json` whose `boot_id` differs
-from the current boot to `prev-boot.json` before replacing it. By default,
-`select_snapshot` returns `prev-boot.json` only when all of these hold: its
-boot differs from the current one, it is non-empty, it is not the snapshot
-recorded in `woken.json`, and `snapshot.json` is from the current boot.
-Otherwise it returns `snapshot.json`. `mark_woken` runs after every
-non-dry, non-`--live` wake.
+### 10.5 Reboot and crash safety
+*(Revised after v1.1: see CHANGELOG "Unreleased".)*
+
+**Boot identity.** `boot_id` is a stable per-boot id: macOS
+`kern.bootsessionuuid`, Linux `/proc/sys/kernel/random/boot_id`, or
+`CLAUDE_HIBERNATE_BOOT_ID`. On macOS `boot_time` also records
+`kern.boottime` seconds. v1.1 stored those seconds in `boot_id`, but they
+are not stable: macOS shifts boottime when it corrects the clock, so one boot
+could record ids 1 s apart. `same_boot(a, b)`:
+1. both have a non-numeric `boot_id` → equal ids;
+2. else both have seconds (a numeric `boot_id` or `boot_time`) → within
+   120 s. NTP corrections stay far below that over months of uptime, while
+   two boots are apart by at least the first one's whole uptime plus a
+   restart;
+3. else unknown, which never counts as a different boot.
+
+**Preservation** (`write_snapshot`, before replacing `snapshot.json`):
+- positively a different boot → copy it to `prev-boot.json`;
+- otherwise, same scope, and at least half of its sessions (and at least 2)
+  are absent from the new snapshot (matched by session id, or by pid within
+  one boot, since `/clear` changes the id) → copy it to `pre-drop.json`.
+  An existing `pre-drop.json` is kept instead when it is from this boot, not
+  consumed, and has more sessions than the snapshot being replaced, so a
+  crash that kills sessions in waves keeps the snapshot from before the
+  first wave.
+
+**Consumed.** A snapshot is consumed when `woken.json` names it or names a
+newer snapshot (by `snapshot_at`). `mark_woken` runs after every non-dry,
+non-`--live` wake.
+
+**Default selection** (`select_snapshot`, no `--from`). A session is
+*running* if its id is live, or (same boot) its pid is a live session pid.
+Live sessions come from the session registry when any config dir has one,
+else from `collect_running`. A session is *wakeable* if it is not running
+and its cwd exists.
+1. `snapshot.json`, unless none of its sessions is wakeable.
+2. Otherwise, the newest eligible preserved snapshot with a wakeable
+   session: `pre-drop.json` (same boot, not consumed) or `prev-boot.json`
+   (different boot, not consumed, and `snapshot.json` is from this boot).
+3. Otherwise `snapshot.json` (or the legacy v0 file if it is missing).
+
+So the newest snapshot always wins while it still has something to wake,
+for example after a crash with no reboot. An eligible snapshot that is passed
+over gets a note naming it.
+
+**Reporting.** `select_snapshot` writes a "Using <file> (<time>, <n>
+sessions, <k> to wake): <why>" line and a table of the newest snapshots
+(current, pre-drop, prev-boot, history; deduplicated) to a report file.
+`list` prints the report; `wake --dry-run` prints it as `#` comments; `wake`
+prints the "Using" line. When the default choice is older than the newest
+snapshot, a note goes to stderr. At 30 minutes or more it is a `WARNING`
+block with both times and counts and the `--from` to use instead.
 
 ### 10.6 claude-as compatibility
 `resume_cmd` picks the account for each session in this order:

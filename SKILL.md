@@ -37,10 +37,15 @@ have it on PATH as `claude-hibernate`).
 1. **Before shutdown:** run `hibernate --all` (or plain `hibernate` for just
    the current repo's worktrees). Confirm the reported count looks right —
    `hibernate --all --dry-run` first if unsure.
-2. **After reboot:** run `list` to see the snapshot, `wake --dry-run` to
-   eyeball the exact resume commands, then `wake`. After an *unplanned*
-   reboot, `wake` automatically uses the last snapshot from before it
-   (`prev-boot.json`), even if an auto-snapshot already ran since.
+2. **After a reboot or crash:** run `list` to see which snapshot `wake` will
+   use and why (plus the newest alternatives), `wake --dry-run` to eyeball
+   the exact resume commands, then `wake`. By default `wake` uses the
+   newest snapshot. Only if every session in it is still running (an
+   auto-snapshot ran after the others died) does it fall back to the
+   snapshot saved before they died: `pre-drop.json` after a crash in this
+   boot, `prev-boot.json` after an unplanned reboot. It warns, with times
+   and counts, when the snapshot it uses is older than the newest one;
+   `--from` picks explicitly.
 3. If anything looks off at any point: `doctor` pinpoints what's broken
    (detection, transcript layout, launcher, state dir) as ok/warn/FAIL lines.
 
@@ -49,7 +54,8 @@ have it on PATH as `claude-hibernate`).
 ```bash
 claude-hibernate hibernate [--all|--repo|--here] [--dry-run] [--quiet]
 claude-hibernate wake [--dry-run] [--fork] [--live] [--launcher <name>]
-                      [--no-layout] [--no-bg] [--from current|prev-boot|PATH]
+                      [--no-layout] [--no-bg]
+                      [--from current|pre-drop|prev-boot|PATH]
                       [--profile <claude-as profile>]
 claude-hibernate list [--live] [--from ...]
 claude-hibernate iterm setup|status

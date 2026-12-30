@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`wake` could resume a days-old snapshot after a crash.** On macOS the
+  boot id was `kern.boottime` seconds. macOS shifts that value when it
+  corrects the clock, so one boot could record two ids 1 s apart. An old
+  snapshot from the same boot was then saved as `prev-boot.json`. After a
+  crash with no reboot (every session killed by a memory or disk-full event),
+  `wake` preferred it to the newest snapshot. Boots are now identified by
+  `kern.bootsessionuuid`; Linux still uses `/proc/sys/kernel/random/boot_id`.
+  The boottime seconds are kept in a new `boot_time` field. Snapshots from
+  1.1, which have only the seconds, match the current boot when they are
+  within 120 s of it, so upgrading never turns a same-boot snapshot into a
+  "previous boot".
+- An unwoken `prev-boot.json` no longer stays preferred indefinitely. `wake`
+  falls back to it only while every session in the newest snapshot is still
+  running, and waking any newer snapshot supersedes it.
+
+### Added
+
+- **`pre-drop.json`.** In the same boot, when a new snapshot would replace
+  one that lost at least half of its sessions (and at least 2), the old one
+  is saved first. So an auto-snapshot taken after a crash can't overwrite
+  the sessions that died. If sessions die in waves, the snapshot from before
+  the first wave is kept until it is woken. `--from pre-drop` picks it.
+- `list` and `wake --dry-run` show which snapshot is used and why, plus a
+  table of the newest snapshots: time, session count, how many would wake,
+  and the path to pass to `--from`. When `wake` uses a snapshot older than
+  the newest one, it says so: a note, or a `WARNING` with both times and
+  counts once the gap is 30 minutes or more.
+
+### Changed
+
+- Default snapshot choice: the newest snapshot, unless all of its sessions
+  are still running. In that case `wake` uses the newest unwoken
+  `pre-drop.json` or `prev-boot.json` that still has sessions to wake.
+- Snapshots record `boot_time` next to `boot_id` (still schema 3).
+  Downgrading to 1.1 after a snapshot has been written makes 1.1 see one
+  spurious reboot: it compares the new `boot_id` with boottime seconds.
+
 ## 1.1.0 — 2026-12-04
 
 Brings detection up to date with Claude Code 2.1.33x, and restores your exact

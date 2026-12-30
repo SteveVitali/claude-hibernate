@@ -20,6 +20,7 @@ LEGACY_SNAPSHOT_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-hibernate.jso
 HISTORY_DIR="$STATE_DIR/history"
 LIVE_DIR="$STATE_DIR/live"
 PREV_BOOT_FILE="$STATE_DIR/prev-boot.json"
+PRE_DROP_FILE="$STATE_DIR/pre-drop.json"
 WOKEN_FILE="$STATE_DIR/woken.json"
 DATA_DIR="${CLAUDE_HIBERNATE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-hibernate}"
 ITERM_VENV="$DATA_DIR/venv"
@@ -65,10 +66,12 @@ OPTIONS
               already-running skip)
   --live      wake: source currently-RUNNING sessions instead of the snapshot
               (requires --dry-run or --fork)
-  --from <current|prev-boot|PATH>
-              wake/list: which snapshot to use (default: the newest snapshot
-              from before the last reboot that has not been woken yet, else
-              the current one)
+  --from <current|pre-drop|prev-boot|PATH>
+              wake/list: which snapshot to use. Default: the newest one
+              (current), unless all of its sessions are still running; then
+              the newest unwoken snapshot saved before sessions died
+              (pre-drop: a crash this boot; prev-boot: a reboot). wake and
+              list say which they chose and why, and warn when it is older
   --no-layout wake: ignore the captured terminal layout (plain grid instead)
   --no-bg     wake: do not restart background (`claude --bg`) sessions
   --profile <name>
@@ -190,6 +193,11 @@ script_abs_path() {
 
 ensure_state_dirs() { mkdir -p "$STATE_DIR" "$HISTORY_DIR" "$LIVE_DIR"; }
 
+# Temp files to remove on exit (appended to by the functions that make them).
+TMP_FILES=""
+# shellcheck disable=SC2086
+trap 'rm -f $TMP_FILES' EXIT
+
 is_version_shaped() {
   # e.g. "2.1.202" — digits and dots only, starting with a digit.
   case "$1" in
@@ -227,17 +235,31 @@ config_dirs() {
   } | awk 'NF && !seen[$0]++'
 }
 
-# boot_id: identifies the current boot, so snapshots taken before a reboot can
-# be told apart from ones taken after it.
-boot_id() {
+# boot_identity: "<boot_id>|<boot_time>" for the current boot, so snapshots
+# taken before a reboot can be told apart from ones taken after it.
+#   boot_id    a stable per-boot id: macOS kern.bootsessionuuid, Linux
+#              /proc/sys/kernel/random/boot_id, or CLAUDE_HIBERNATE_BOOT_ID.
+#   boot_time  macOS kern.boottime seconds (empty elsewhere). v1.1 used this
+#              as the boot id, but it is NOT stable: macOS shifts it when the
+#              clock is corrected, so one boot can report 1795442028 and later
+#              1795442029. It is kept only to match v1.1 snapshots (see
+#              same_boot in PY_SNAPLIB).
+# The sysctl keys are macOS-only; elsewhere they fail fast and /proc is used.
+boot_identity() {
+  local id="" bt=""
   if [ -n "${CLAUDE_HIBERNATE_BOOT_ID:-}" ]; then
-    printf '%s\n' "$CLAUDE_HIBERNATE_BOOT_ID"
-  elif [ -r /proc/sys/kernel/random/boot_id ]; then
-    cat /proc/sys/kernel/random/boot_id
-  else
-    # "{ sec = 1795442028, usec = 447610 } Mon Nov 23 …" -> 1795442028
-    sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ *sec = \([0-9]*\),.*/\1/p'
+    printf '%s|\n' "$CLAUDE_HIBERNATE_BOOT_ID"
+    return
   fi
+  # "{ sec = 1795442028, usec = 447610 } Mon Nov 23 …" -> 1795442028
+  bt=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ *sec = \([0-9]*\),.*/\1/p')
+  id=$(sysctl -n kern.bootsessionuuid 2>/dev/null | tr -d '[:space:]')
+  is_uuid "$id" || id=""
+  if [ -z "$id" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+    id=$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id)
+  fi
+  [ -n "$id" ] || id="$bt"
+  printf '%s|%s\n' "$id" "$bt"
 }
 
 # registry_scan: Claude Code (2.1.x+) keeps a registry of its running
@@ -321,16 +343,6 @@ for cfg in os.environ.get("CFG_LIST", "").splitlines():
         name = " ".join(str(d.get("name") or "").split()).replace("|", "/")
         print("%d|%s|%s|%s|%s|%s|%s" % (pid, cwd, sid, kind, cfg, tty, name))
 PY
-}
-
-# --- Snapshot path resolution (with legacy v0 fallback for reads) ------------
-snapshot_for_read() {
-  if [ -f "$SNAPSHOT_FILE" ]; then
-    printf '%s\n' "$SNAPSHOT_FILE"
-  elif [ -f "$LEGACY_SNAPSHOT_FILE" ]; then
-    err "Note: reading legacy snapshot at $LEGACY_SNAPSHOT_FILE (new snapshots go to $SNAPSHOT_FILE)."
-    printf '%s\n' "$LEGACY_SNAPSHOT_FILE"
-  fi
 }
 
 # --- Scope filtering ---------------------------------------------------------
@@ -827,27 +839,113 @@ PY
 }
 
 # --- Snapshot I/O ------------------------------------------------------------
+# Python shared by write_snapshot and select_snapshot (prepended to their
+# programs): snapshot loading, boot comparison, timestamps, liveness.
+IFS= read -r -d '' PY_SNAPLIB <<'PY' || true
+import datetime, glob, json, os, shutil, sys, time
+
+# Two boot_time readings (macOS kern.boottime seconds) within this many
+# seconds are the same boot. The value jitters within one boot by the clock
+# corrections applied since: NTP keeps those to well under a second a day, so
+# 120 s covers months of uptime. Two different boots are apart by at least
+# the first boot's whole uptime plus a shutdown and startup, and a snapshot
+# can only exist after the first boot was up long enough to run one. Used
+# only when one side has no stable boot id (snapshots written by v1.1).
+BOOT_TOLERANCE = 120
+
+def load_doc(path):
+    try:
+        with open(path) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def sessions_of(doc):
+    return [s for s in (doc.get("sessions") or []) if isinstance(s, dict)]
+
+def boot_key(doc):
+    # (stable id, boottime seconds). v1.1 stored kern.boottime seconds in
+    # boot_id; this version stores a stable id there, seconds in boot_time.
+    bid = str(doc.get("boot_id") or "").strip()
+    bt = str(doc.get("boot_time") or "").strip()
+    uid = secs = None
+    if bid.isdigit():
+        secs = int(bid)
+    elif bid:
+        uid = bid
+    if secs is None and bt.isdigit():
+        secs = int(bt)
+    return uid, secs
+
+def same_boot(a, b):
+    # True / False, or None when the two cannot be compared (no boot info).
+    (ua, sa), (ub, sb) = boot_key(a), boot_key(b)
+    if ua and ub:
+        return ua == ub
+    if sa is not None and sb is not None:
+        return abs(sa - sb) <= BOOT_TOLERANCE
+    return None
+
+def snap_time(doc):
+    try:
+        t = datetime.datetime.fromisoformat(str(doc.get("snapshot_at")))
+        if t.tzinfo is None:
+            t = t.astimezone()
+        return t.timestamp()
+    except Exception:
+        return None
+
+def consumed(doc, woken):
+    # A wake of this snapshot, or of a newer one, has already superseded it.
+    if not woken:
+        return False
+    if [woken.get("snapshot_at"), woken.get("boot_id")] == [doc.get("snapshot_at"), doc.get("boot_id")]:
+        return True
+    wt, dt = snap_time(woken), snap_time(doc)
+    return wt is not None and dt is not None and wt >= dt
+
+def lost_sessions(old, new, same):
+    # Sessions of `old` that are absent from `new`. Within one boot a pid
+    # match also counts (the session id changes on /clear).
+    sids = set(s.get("session_id") for s in sessions_of(new))
+    pids = set(str(s["pid"]) for s in sessions_of(new) if s.get("pid")) if same else set()
+    return [s for s in sessions_of(old)
+            if s.get("session_id") not in sids and not (pids and str(s.get("pid", "")) in pids)]
+
+def is_drop(old, new, same):
+    # At least half of the old snapshot's sessions (and at least 2) are gone.
+    lost = len(lost_sessions(old, new, same))
+    return lost >= 2 and 2 * lost >= len(sessions_of(old))
+
+def preserve(src, dst):
+    tmp = dst + ".tmp.%d" % os.getpid()
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+PY
+
 write_snapshot() {
   # stdin: collect_running records. $1 (optional): layouts JSON file.
-  # Atomic write + history copy + prune. When the snapshot being replaced was
-  # taken in an EARLIER boot, it is first preserved as prev-boot.json — so an
-  # auto-snapshot after an unplanned reboot can never clobber the set of
-  # sessions you had before it. (Records go through a temp file: the python
-  # program itself occupies stdin.)
-  local recs
+  # Atomic write + history copy + prune. Before replacing snapshot.json, it is
+  # preserved when the new snapshot suggests its sessions died:
+  #   prev-boot.json  it was taken in an EARLIER boot, so an auto-snapshot
+  #                   after an unplanned reboot can't clobber your sessions;
+  #   pre-drop.json   same boot, but at least half of its sessions (and at
+  #                   least 2) are gone from the new one (a crash or memory
+  #                   event killed them). An unwoken, larger pre-drop.json is
+  #                   kept, so a crash that kills sessions in waves keeps the
+  #                   snapshot from before the first wave.
+  # Prints the session count, then a line per preserved file.
+  local recs ident prog rc
   recs=$(mktemp "${TMPDIR:-/tmp}/ch_snap.XXXXXX")
   cat > "$recs"
-  SNAP_FILE="$SNAPSHOT_FILE" HIST_DIR="$HISTORY_DIR" HIST_KEEP="$HISTORY_KEEP" \
-  PREV_BOOT="$PREV_BOOT_FILE" BOOT_ID="$(boot_id)" LAYOUT_FILE="${1:-}" \
-  CARRY_LAYOUT="$LAYOUT_CAPTURE_FAILED" \
-  SCOPE="$FILTER_MODE" TRIGGER="${CLAUDE_HIBERNATE_TRIGGER:-manual}" \
-  TOOL_VERSION="$CLAUDE_HIBERNATE_VERSION" python3 - "$recs" <<'PY'
-import datetime, glob, json, os, shutil, sys
-
+  ident=$(boot_identity)
+  IFS= read -r -d '' prog <<'PY' || true
 snap_file = os.environ["SNAP_FILE"]
 hist_dir = os.environ.get("HIST_DIR", "")
 keep = int(os.environ.get("HIST_KEEP", "10"))
 boot = os.environ.get("BOOT_ID", "")
+boot_time = os.environ.get("BOOT_TIME", "")
 
 sessions = []
 with open(sys.argv[1]) as fh:
@@ -891,43 +989,52 @@ doc = {
     "tool_version": os.environ.get("TOOL_VERSION", ""),
     "snapshot_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     "boot_id": boot,
+}
+if boot_time.isdigit():
+    doc["boot_time"] = int(boot_time)
+doc.update({
     "scope": os.environ.get("SCOPE", "repo"),
     "trigger": os.environ.get("TRIGGER", "manual"),
     "count": len(sessions),
     "sessions": sessions,
-}
+})
+
+old = load_doc(snap_file) if os.path.isfile(snap_file) else {}
+old_same = same_boot(old, doc) if old else None
+
 # A failed capture (iTerm2 busy, runtime broken) must not erase the last good
 # layout: carry it forward from the snapshot being replaced (same boot only),
 # marked stale.
-if not layouts and os.environ.get("CARRY_LAYOUT") == "1" and os.path.isfile(snap_file):
-    try:
-        with open(snap_file) as fh:
-            old = json.load(fh)
-        if old.get("boot_id") == boot and old.get("layouts"):
-            layouts = old["layouts"]
-            for v in layouts.values():
-                if isinstance(v, dict):
-                    v["stale"] = True
-    except Exception:
-        pass
+if not layouts and os.environ.get("CARRY_LAYOUT") == "1" and old_same is True and old.get("layouts"):
+    layouts = old["layouts"]
+    for v in layouts.values():
+        if isinstance(v, dict):
+            v["stale"] = True
 if layouts:
     doc["layouts"] = layouts
 
 d = os.path.dirname(snap_file) or "."
 os.makedirs(d, exist_ok=True)
 
-# Preserve the last snapshot of a previous boot before replacing it.
+# Preserve the snapshot being replaced when its sessions died (see above).
 prev = os.environ.get("PREV_BOOT", "")
-if prev and boot and os.path.isfile(snap_file):
-    try:
-        with open(snap_file) as fh:
-            old = json.load(fh)
-        if old.get("boot_id") and old.get("boot_id") != boot:
-            tmp = prev + ".tmp.%d" % os.getpid()
-            shutil.copy2(snap_file, tmp)
-            os.replace(tmp, prev)
-    except Exception:
-        pass
+drop = os.environ.get("PRE_DROP", "")
+notes = []
+try:
+    if old and prev and old_same is False:
+        preserve(snap_file, prev)
+        notes.append("prev-boot")
+    elif (old and drop and old_same is not False and old.get("scope") == doc["scope"]
+          and is_drop(old, doc, old_same is True)):
+        kept = load_doc(drop) if os.path.isfile(drop) else {}
+        if not (kept and same_boot(kept, doc) is True
+                and not consumed(kept, load_doc(os.environ.get("WOKEN", "")))
+                and len(sessions_of(kept)) > len(sessions_of(old))):
+            preserve(snap_file, drop)
+            notes.append("pre-drop %d %d" % (len(lost_sessions(old, doc, old_same is True)),
+                                             len(sessions_of(old))))
+except Exception:
+    pass
 
 tmp = os.path.join(d, ".snapshot.tmp.%d" % os.getpid())
 with open(tmp, "w") as fh:
@@ -947,58 +1054,254 @@ if hist_dir:
                 pass
 
 print(len(sessions))
+for n in notes:
+    print(n)
 PY
-  local rc=$?
+  SNAP_FILE="$SNAPSHOT_FILE" HIST_DIR="$HISTORY_DIR" HIST_KEEP="$HISTORY_KEEP" \
+  PREV_BOOT="$PREV_BOOT_FILE" PRE_DROP="$PRE_DROP_FILE" WOKEN="$WOKEN_FILE" \
+  BOOT_ID="${ident%%|*}" BOOT_TIME="${ident#*|}" LAYOUT_FILE="${1:-}" \
+  CARRY_LAYOUT="$LAYOUT_CAPTURE_FAILED" \
+  SCOPE="$FILTER_MODE" TRIGGER="${CLAUDE_HIBERNATE_TRIGGER:-manual}" \
+  TOOL_VERSION="$CLAUDE_HIBERNATE_VERSION" python3 -c "$PY_SNAPLIB$prog" "$recs"
+  rc=$?
   rm -f "$recs"
   return $rc
 }
 
-# select_snapshot: the snapshot wake/list should use (path on stdout, a note
-# on stderr when it is not the obvious one).
-#   --from current | prev-boot | <path>   explicit choice
-#   default: prev-boot.json if it is from an earlier boot, was never woken,
-#            and snapshot.json has since been overwritten in THIS boot (i.e.
-#            an auto-snapshot ran after an unplanned reboot); else the
-#            current snapshot (or the legacy v0 file).
-select_snapshot() {
-  case "$WAKE_FROM" in
-    current) snapshot_for_read; return ;;
-    prev-boot)
-      [ -f "$PREV_BOOT_FILE" ] && printf '%s\n' "$PREV_BOOT_FILE"
-      return ;;
-    "") ;;
-    *) [ -f "$WAKE_FROM" ] && printf '%s\n' "$WAKE_FROM"; return ;;
-  esac
-  if [ -f "$PREV_BOOT_FILE" ] && [ -f "$SNAPSHOT_FILE" ]; then
-    local pick
-    pick=$(python3 - "$SNAPSHOT_FILE" "$PREV_BOOT_FILE" "$WOKEN_FILE" "$(boot_id)" <<'PY' 2>/dev/null
-import json, sys
-def load(p):
-    try:
-        with open(p) as fh:
-            return json.load(fh)
-    except Exception:
-        return {}
-cur, prev, woken, boot = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3]), sys.argv[4]
-prev_key = [prev.get("snapshot_at"), prev.get("boot_id")]
-if (boot and prev.get("boot_id") and prev.get("boot_id") != boot
-        and cur.get("boot_id") == boot and prev.get("count", 0)
-        and [woken.get("snapshot_at"), woken.get("boot_id")] != prev_key):
-    print("prev")
-PY
-)
-    if [ "$pick" = "prev" ]; then
-      err "Note: using the snapshot from before the last reboot ($PREV_BOOT_FILE);"
-      err "      pass --from current for the newest snapshot instead."
-      printf '%s\n' "$PREV_BOOT_FILE"
+# running_index: "pid sid" per running session, machine-wide, for snapshot
+# selection. Claude Code's session registry is exact and fast; only when no
+# config dir has one (older Claude Code) fall back to the process heuristics,
+# which take seconds on a busy machine.
+running_index() {
+  local d saved_mode="$FILTER_MODE"
+  while IFS= read -r d; do
+    if [ -d "$d/sessions" ]; then
+      registry_scan 2>/dev/null | awk -F'|' '$3!="" {print $1" "$3}'
       return
     fi
-  fi
-  snapshot_for_read
+  done < <(config_dirs)
+  FILTER_MODE="all"
+  collect_running 2>/dev/null | awk -F'|' '{print $1" "$3}'
+  FILTER_MODE="$saved_mode"
+}
+
+# prepare_selection: in the calling shell (select_snapshot runs in a command
+# substitution), index the running sessions and create the report file.
+RUNNING_INDEX=""
+SELECT_REPORT=""
+prepare_selection() {
+  RUNNING_INDEX=$(mktemp "${TMPDIR:-/tmp}/ch_running.XXXXXX")
+  SELECT_REPORT=$(mktemp "${TMPDIR:-/tmp}/ch_select.XXXXXX")
+  TMP_FILES="$TMP_FILES $RUNNING_INDEX $SELECT_REPORT"
+  running_index > "$RUNNING_INDEX"
+}
+
+# select_snapshot: the snapshot wake/list should use. Path on stdout; notes
+# and warnings on stderr; a "Using ...: why" line plus a table of the newest
+# snapshots in $SELECT_REPORT (see prepare_selection).
+#   --from current | pre-drop | prev-boot | <path>   explicit choice
+#   default: snapshot.json, the newest snapshot, unless none of its sessions
+#     is left to wake (all still running: it was taken AFTER the others died,
+#     e.g. by an auto-snapshot right after an unplanned reboot or a crash).
+#     Then the newest preserved snapshot that still has sessions to wake and
+#     that no wake has used or superseded (by waking a newer snapshot):
+#     pre-drop.json (this boot) or prev-boot.json (an earlier boot).
+#   Waking a snapshot older than the newest one prints a warning that says
+#   so; a preserved snapshot that is passed over gets a note.
+select_snapshot() {
+  local ident prog
+  ident=$(boot_identity)
+  IFS= read -r -d '' prog <<'PY' || true
+snap_path = os.environ["SNAP"]
+legacy = os.environ.get("LEGACY", "")
+prev_path = os.environ.get("PREV", "")
+drop_path = os.environ.get("DROP", "")
+hist_dir = os.environ.get("HIST", "")
+frm = os.environ.get("FROM", "")
+home = os.environ.get("HOME", "")
+now = {"boot_id": os.environ.get("BOOT_ID", ""), "boot_time": os.environ.get("BOOT_TIME", "")}
+woken = load_doc(os.environ.get("WOKEN", ""))
+verb = "wake will use" if os.environ.get("CMD") == "list" else "waking"
+WARN_AFTER = 30 * 60      # "meaningfully older": a few auto-snapshot intervals
+
+pids, sids = set(), set()
+try:
+    with open(os.environ.get("RUNNING", "")) as fh:
+        for line in fh:
+            f = line.split()
+            if len(f) >= 2:
+                pids.add(f[0])
+                sids.add(f[1])
+except Exception:
+    pass
+
+def describe(path, label):
+    doc = load_doc(path)
+    ss = sessions_of(doc)
+    same = same_boot(doc, now) is True
+    def running(s):
+        return s.get("session_id") in sids or (same and str(s.get("pid", "")) in pids)
+    wake = [s for s in ss if s.get("session_id") and s.get("cwd")
+            and os.path.isdir(s["cwd"]) and not running(s)]
+    return {"path": path, "label": label, "doc": doc, "t": snap_time(doc),
+            "count": len(ss), "wake": len(wake)}
+
+def key(c):
+    return (c["doc"].get("snapshot_at"), str(c["doc"].get("boot_id")), c["count"]) if c else None
+
+def tilde(p):
+    return "~" + p[len(home):] if home and (p == home or p.startswith(home + "/")) else p
+
+def name(c):
+    if c["label"] == "history":
+        return "history/" + os.path.basename(c["path"])
+    if c["label"] in ("current", "prev-boot", "pre-drop"):
+        return os.path.basename(c["path"])
+    return tilde(c["path"])
+
+def when(c):
+    if c["t"] is None:
+        return str(c["doc"].get("snapshot_at") or "?")
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(c["t"]))
+
+def n_s(n):
+    return "%d session%s" % (n, "" if n == 1 else "s")
+
+def summary(c):
+    return "%s, %s, %d to wake" % (when(c), n_s(c["count"]), c["wake"])
+
+def span(sec):
+    sec = int(sec)
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    if d:
+        return "%dd %dh" % (d, h)
+    if h:
+        return "%dh %dm" % (h, m)
+    return "%dm" % m if m else "%ds" % sec
+
+def err(msg):
+    sys.stderr.write(msg + "\n")
+
+cur = None
+if os.path.isfile(snap_path):
+    cur = describe(snap_path, "current")
+elif legacy and os.path.isfile(legacy):
+    cur = describe(legacy, "legacy")
+prev = describe(prev_path, "prev-boot") if prev_path and os.path.isfile(prev_path) else None
+drop = describe(drop_path, "pre-drop") if drop_path and os.path.isfile(drop_path) else None
+hist = []
+if hist_dir:
+    hist = [describe(f, "history")
+            for f in sorted(glob.glob(os.path.join(hist_dir, "snapshot_*.json")), reverse=True)]
+
+pick, why, pending = None, "", []
+if frm == "current":
+    pick, why = cur, "--from current"
+elif frm in ("prev-boot", "pre-drop"):
+    pick, why = (prev if frm == "prev-boot" else drop), "--from " + frm
+    if not pick:
+        err("No %s snapshot (%s)." % (frm, prev_path if frm == "prev-boot" else drop_path))
+elif frm:
+    if os.path.isfile(frm):
+        pick, why = describe(frm, "file"), "--from " + frm
+    else:
+        err("No snapshot file at %s." % frm)
+elif cur:
+    pick = cur
+    if cur["label"] == "current":
+        eligible = []
+        if (prev and prev["count"] and same_boot(cur["doc"], now) is True
+                and same_boot(prev["doc"], now) is False and not consumed(prev["doc"], woken)):
+            eligible.append(prev)
+        if (drop and drop["count"] and same_boot(drop["doc"], now) is True
+                and not consumed(drop["doc"], woken)):
+            eligible.append(drop)
+        eligible.sort(key=lambda c: c["t"] or 0, reverse=True)
+        if cur["wake"] == 0:
+            pick = next((c for c in eligible if c["wake"] > 0), cur)
+        pending = [c for c in eligible if c is not pick and c["wake"] > 0]
+    if pick is cur and cur["wake"]:
+        why = "the newest snapshot; %d of its %s %s not running" % (
+            cur["wake"], n_s(cur["count"]), "is" if cur["wake"] == 1 else "are")
+    elif pick is cur:
+        why = "the newest snapshot (all of its sessions are still running or their directories are gone)"
+    elif pick is prev:
+        why = ("the snapshot from before the last reboot, not woken yet; the newer %s has "
+               "nothing left to wake (its sessions are still running)" % name(cur))
+    else:
+        lost = len(lost_sessions(pick["doc"], cur["doc"], True))
+        why = ("the last snapshot before %d of its %s disappeared, not woken yet; the newer %s "
+               "has nothing left to wake (its sessions are still running)"
+               % (lost, n_s(pick["count"]), name(cur)))
+
+if not pick:
+    sys.exit(0)
+if pick["label"] == "legacy":
+    err("Note: reading legacy snapshot at %s (new snapshots go to %s)." % (pick["path"], snap_path))
+
+# Loud warning when the default choice is older than the newest snapshot.
+dated = [c for c in [cur, drop, prev] + hist if c and c["t"] is not None]
+newest = max(dated, key=lambda c: c["t"]) if dated else None
+if not frm and newest and pick["t"] is not None and newest["t"] - pick["t"] > 1:
+    gap = newest["t"] - pick["t"]
+    to_newest = "--from current" if newest is cur else "--from " + tilde(newest["path"])
+    if gap >= WARN_AFTER:
+        err("")
+        err("WARNING: %s an OLDER snapshot, %s older than the newest one." % (verb, span(gap)))
+        err("  using : %-16s %s" % (name(pick), summary(pick)))
+        err("          (%s)" % why)
+        err("  newest: %-16s %s" % (name(newest), summary(newest)))
+        err("  To wake the newest instead: claude-hibernate wake %s" % to_newest)
+        err("")
+    else:
+        err("Note: %s %s, %s older than the newest snapshot, %s (%s)."
+            % (verb, name(pick), span(gap), name(newest), summary(newest)))
+        err("      To wake that one instead: claude-hibernate wake %s" % to_newest)
+for c in pending:
+    err("Note: %s (%s), saved %s, has not been woken."
+        % (name(c), summary(c), "before the last reboot" if c is prev else
+           "before most of its sessions disappeared"))
+    err("      Wake uses the newer %s. To wake it instead: --from %s" % (name(pick), c["label"]))
+
+# Report: the choice, then the newest snapshots (specials always shown).
+rows, seen = [], set()
+for c in [cur, drop, prev] + hist:
+    if c and key(c) not in seen:
+        seen.add(key(c))
+        rows.append(c)
+rows.sort(key=lambda c: c["t"] if c["t"] is not None else float("-inf"), reverse=True)
+shown = [r for i, r in enumerate(rows) if i < 5 or r["label"] != "history" or key(r) == key(pick)]
+report = os.environ.get("REPORT", "")
+if report:
+    with open(report, "w") as fh:
+        fh.write("Using %s (%s): %s.\n" % (name(pick), summary(pick), why))
+        fh.write("Snapshots, newest first (choose with --from current|pre-drop|prev-boot|PATH):\n")
+        for r in shown:
+            notes = []
+            if r["label"] == "prev-boot":
+                notes.append({True: "same boot", False: "earlier boot"}.get(same_boot(r["doc"], now), ""))
+            if r["label"] in ("prev-boot", "pre-drop") and consumed(r["doc"], woken):
+                notes.append("woken" if woken.get("snapshot_at") == r["doc"].get("snapshot_at")
+                             else "superseded by a later wake")
+            notes = [n for n in notes if n]
+            fh.write("  %s %-9s %-23s %13s %4d to wake  %s%s\n" % (
+                "*" if key(r) == key(pick) else " ", r["label"], when(r), n_s(r["count"]),
+                r["wake"], tilde(r["path"]), "  (%s)" % ", ".join(notes) if notes else ""))
+        if len(rows) > len(shown):
+            fh.write("    ... %d older in history/\n" % (len(rows) - len(shown)))
+print(pick["path"])
+PY
+  SNAP="$SNAPSHOT_FILE" LEGACY="$LEGACY_SNAPSHOT_FILE" PREV="$PREV_BOOT_FILE" \
+  DROP="$PRE_DROP_FILE" HIST="$HISTORY_DIR" WOKEN="$WOKEN_FILE" FROM="$WAKE_FROM" \
+  BOOT_ID="${ident%%|*}" BOOT_TIME="${ident#*|}" RUNNING="$RUNNING_INDEX" \
+  REPORT="$SELECT_REPORT" CMD="$CMD" python3 -c "$PY_SNAPLIB$prog"
 }
 
 mark_woken() {
-  # Remember which snapshot was woken, so select_snapshot stops preferring it.
+  # Remember which snapshot was woken, so select_snapshot stops preferring it
+  # (or any older preserved snapshot).
   python3 - "$1" "$WOKEN_FILE" <<'PY' 2>/dev/null || true
 import datetime, json, os, sys
 try:
@@ -1889,7 +2192,7 @@ cmd_hibernate() {
     collect_running | print_session_table live
     exit 0
   fi
-  local rows n recs layoutf nbg
+  local rows out n recs layoutf nbg kind lost total
   rows=$(collect_running)
   if [ -z "$rows" ]; then
     info "No running sessions matched (scope=$FILTER_MODE). Snapshot not written."
@@ -1900,9 +2203,16 @@ cmd_hibernate() {
   layoutf=$(mktemp "${TMPDIR:-/tmp}/ch_layouts.XXXXXX")
   printf '%s\n' "$rows" > "$recs"
   capture_layouts "$recs" > "$layoutf" 2>>"$STATE_DIR/layout.log"
-  n=$(write_snapshot "$layoutf" < "$recs") || { rm -f "$recs" "$layoutf"; die "Failed to write snapshot."; }
+  out=$(write_snapshot "$layoutf" < "$recs") || { rm -f "$recs" "$layoutf"; die "Failed to write snapshot."; }
+  n=$(printf '%s\n' "$out" | head -n 1)
   nbg=$(awk -F'|' '$7=="bg"' "$recs" | grep -c . || true)
   rm -f "$recs" "$layoutf"
+  while read -r kind lost total; do
+    case "$kind" in
+      prev-boot) info "Saved the snapshot from the previous boot as $PREV_BOOT_FILE." ;;
+      pre-drop)  info "$lost of the previous snapshot's $total sessions are gone; saved it as $PRE_DROP_FILE." ;;
+    esac
+  done < <(printf '%s\n' "$out" | sed 1d)
   info "Hibernated $n session(s) ($nbg background) (scope=$FILTER_MODE) to $SNAPSHOT_FILE"
   if [ "$QUIET" != "1" ]; then layout_summary "$SNAPSHOT_FILE" | sed 's/^/  layout: /'; fi
   info "History kept in $HISTORY_DIR (last $HISTORY_KEEP)."
@@ -1914,8 +2224,10 @@ cmd_list() {
     exit 0
   fi
   local snap
+  prepare_selection
   snap=$(select_snapshot)
   [ -n "$snap" ] || die "No snapshot file at $SNAPSHOT_FILE. Run 'hibernate' first."
+  cat "$SELECT_REPORT"
   python3 - "$snap" <<'PY'
 import json, sys
 try:
@@ -1944,7 +2256,6 @@ for s in doc.get("sessions", []):
 PY
 }
 
-WAKE_TMPFILES=""
 cmd_wake() {
   if [ -n "$WAKE_PROFILE" ] && ! command -v claude-as >/dev/null 2>&1; then
     die "--profile needs claude-as on PATH (github.com/SteveVitali/claude-as)."
@@ -1952,9 +2263,7 @@ cmd_wake() {
   local recfile bgfile
   recfile=$(mktemp "${TMPDIR:-/tmp}/ch_wake.XXXXXX")
   bgfile=$(mktemp "${TMPDIR:-/tmp}/ch_wakebg.XXXXXX")
-  WAKE_TMPFILES="$recfile $bgfile"
-  # shellcheck disable=SC2064,SC2086
-  trap 'rm -f $WAKE_TMPFILES' EXIT
+  TMP_FILES="$TMP_FILES $recfile $bgfile"
 
   local snap="" pid cwd sid branch source flags kind cfg tty summary
   if [ "$LIVE" = "1" ]; then
@@ -1975,8 +2284,14 @@ cmd_wake() {
     done < <(collect_running)
     { [ -s "$recfile" ] || [ -s "$bgfile" ]; } || { info "No running sessions matched (scope=$FILTER_MODE)."; exit 0; }
   else
+    prepare_selection
     snap=$(select_snapshot)
     [ -n "$snap" ] || die "No snapshot file at $SNAPSHOT_FILE. Run 'hibernate' first."
+    # Say which snapshot and why: the full table for --dry-run (as comments,
+    # so the output stays paste-able), the one-line reason otherwise.
+    if [ "$QUIET" != "1" ]; then
+      if [ "$DRY_RUN" = "1" ]; then sed 's/^/# /' "$SELECT_REPORT"; else head -n 1 "$SELECT_REPORT"; fi
+    fi
 
     # Duplicate-session guard: skip sessions that are still running (waking
     # them would attach two processes to one session id) unless --fork.
@@ -2522,6 +2837,7 @@ cmd_doctor() {
 
   # 10. snapshot
   local snap
+  prepare_selection
   snap=$(select_snapshot 2>/dev/null)
   if [ -n "$snap" ]; then
     local age_days
